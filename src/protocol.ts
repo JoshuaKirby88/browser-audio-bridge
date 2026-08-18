@@ -18,11 +18,6 @@ import {
 } from "./providers/index.js";
 import { z } from "zod";
 
-export type Command = {
-  id?: string | undefined;
-  method: string;
-  params?: Record<string, any> | undefined;
-};
 export const CommandSchema = z
   .object({
     id: z.string().optional(),
@@ -30,6 +25,7 @@ export const CommandSchema = z
     params: z.record(z.unknown()).optional(),
   })
   .strict();
+export type Command = z.infer<typeof CommandSchema>;
 
 const sessionInput = z.object({ sessionId: z.string().min(1) }).strict();
 const frequencies = z
@@ -217,11 +213,11 @@ export class SessionDispatcher {
     } catch {
       throw errors.invalid("invalid session command");
     }
-    const p = command.params ?? {};
+    const params = command.params ?? {};
     switch (command.method) {
       case "start":
       case "start_session": {
-        const input = parse("start_session", p);
+        const input = parse("start_session", params);
         const session = await startSession({
           url: input.url,
           artifactRoot: input.artifactRoot,
@@ -232,7 +228,7 @@ export class SessionDispatcher {
       }
       case "observe":
       case "observe_page": {
-        const input = parse("observe_page", p);
+        const input = parse("observe_page", params);
         return validateOutput(
           "observe_page",
           await runSessionEffect(this.get(input).observe()),
@@ -240,7 +236,7 @@ export class SessionDispatcher {
       }
       case "waitForQuestion":
       case "wait_for_question": {
-        const input = parse("wait_for_question", p);
+        const input = parse("wait_for_question", params);
         return validateOutput(
           "wait_for_question",
           await runSessionEffect(
@@ -250,11 +246,11 @@ export class SessionDispatcher {
       }
       case "answerAudio":
       case "queue_microphone_audio": {
+        const { path, ...parametersWithoutPath } = params;
         const normalized =
-          command.method === "answerAudio" && typeof p.path === "string"
-            ? { ...p, audioPath: p.path }
-            : p;
-        if ("path" in normalized) delete normalized.path;
+          command.method === "answerAudio" && typeof path === "string"
+            ? { ...parametersWithoutPath, audioPath: path }
+            : params;
         const input = parse("queue_microphone_audio", normalized);
         return validateOutput(
           "queue_microphone_audio",
@@ -269,7 +265,7 @@ export class SessionDispatcher {
       }
       case "waitForResult":
       case "wait_for_submission_result": {
-        const input = parse("wait_for_submission_result", p);
+        const input = parse("wait_for_submission_result", params);
         return validateOutput(
           "wait_for_submission_result",
           await runSessionEffect(
@@ -279,7 +275,7 @@ export class SessionDispatcher {
       }
       case "finish":
       case "finish_session": {
-        const input = parse("finish_session", p);
+        const input = parse("finish_session", params);
         const session = this.get(input);
         const result = await runSessionEffect(session.finish());
         this.sessions.delete(session.id);
@@ -290,7 +286,7 @@ export class SessionDispatcher {
         const synthesizer = await this.getSynthesizer();
         if (!synthesizer)
           throw errors.provider("text synthesis provider is not configured");
-        const input = parse("speak_into_microphone", p);
+        const input = parse("speak_into_microphone", params);
         const session = this.get(input);
         return validateOutput(
           "speak_into_microphone",
@@ -308,7 +304,7 @@ export class SessionDispatcher {
       case "transcribe_audio": {
         if (!this.providers.recognizer)
           throw errors.transcription("speech recognizer is not configured");
-        const input = parse("transcribe_audio", p);
+        const input = parse("transcribe_audio", params);
         const artifact = this.get(input).getArtifact(input.artifactId);
         return validateOutput(
           "transcribe_audio",

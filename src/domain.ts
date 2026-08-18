@@ -158,9 +158,6 @@ export interface QuestionTurn {
 export interface AnsweringTurn extends QuestionTurn {
   readonly answer: AudioArtifact;
 }
-export interface SubmittedTurn extends AnsweringTurn {
-  readonly upload: AudioArtifact;
-}
 export const QuestionTurnSchema = Schema.Struct({
   turnId: TurnId,
   questionId: QuestionId,

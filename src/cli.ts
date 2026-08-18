@@ -145,7 +145,7 @@ async function stdio(mcp = false) {
   const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
   for await (const line of rl) {
     if (!line.trim()) continue;
-    let input: Command;
+    let input: Command | undefined;
     try {
       input = CommandSchema.parse(JSON.parse(line));
       const result = await dispatcher.dispatch(input);
@@ -155,7 +155,7 @@ async function stdio(mcp = false) {
         ? error
         : errors.invalid("invalid NDJSON command");
       output({
-        id: (input! as Command)?.id,
+        id: input?.id,
         ok: false,
         error: { tag: e._tag, message: e.message, context: e.context },
       });

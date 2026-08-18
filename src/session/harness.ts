@@ -36,7 +36,7 @@ import {
 import {
   asId,
   errors,
-  HarnessError,
+  type HarnessError,
   isHarnessError,
   MicrophoneEventV1Schema,
   QuestionDeclarationV1Schema,
@@ -51,6 +51,7 @@ import {
   type Artifact,
   type AudioArtifact,
   type PageObservation,
+  type QuestionId,
   type QuestionTurn,
   type SessionId,
   type SessionReport,
@@ -150,32 +151,9 @@ export const SpeakingHarnessLive = SpeakingHarnessFromBoundaries.pipe(
   ),
 );
 
-type Declaration = {
-  protocolVersion: number;
-  turnId: string;
-  questionId: string;
-  sourceUrl: string;
-};
-type Playback = {
-  protocolVersion: number;
-  turnId: string;
-  questionId: string;
-  phase: "started" | "ended" | "error";
-};
-type Submission = {
-  protocolVersion: number;
-  turnId: string;
-  questionId: string;
-  status: string;
-  uploadUrl: string;
-};
-type MicEvent = {
-  protocolVersion: number;
-  turnId: string;
-  phase: "started" | "ended" | "error";
-  streamId: string;
-  trackId: string;
-};
+type Declaration = typeof QuestionDeclarationV1Schema.Type;
+type Submission = typeof SubmissionEventV1Schema.Type;
+type MicEvent = typeof MicrophoneEventV1Schema.Type;
 
 export class LiveSession implements SpeakingSession {
   readonly id: SessionId;
@@ -252,7 +230,7 @@ export class LiveSession implements SpeakingSession {
       throw errors.protocol(
         "answer artifact can only be created for a ready turn",
       );
-    return await this.store.putAudio(
+    return this.store.putAudio(
       await this.boundaries.codec.normalize(bytes),
       this.state.turn.turnId,
       {
@@ -281,7 +259,7 @@ export class LiveSession implements SpeakingSession {
       throw errors.correlation(
         "synthesized audio checksum does not match its artifact",
       );
-    return await this.createAnswerArtifact(bytes, decoded.metadata ?? {});
+    return this.createAnswerArtifact(bytes, decoded.metadata ?? {});
   }
   publicSession(): SpeakingSession {
     const session: SpeakingSession = Object.freeze({
@@ -312,7 +290,7 @@ export class LiveSession implements SpeakingSession {
     tag: TimelineEvent["tag"],
     fields: {
       turnId?: TurnId;
-      questionId?: any;
+      questionId?: QuestionId;
       artifact?: Artifact;
       detail?: Record<string, unknown> | undefined;
     } = {},
@@ -377,7 +355,7 @@ export class LiveSession implements SpeakingSession {
           QuestionDeclarationV1Schema,
           input,
           "question declaration",
-        ) as Declaration;
+        );
         this.ensureCurrent(payload.turnId);
         if (this.declarations.has(payload.turnId))
           throw errors.protocol("duplicate question declaration");
@@ -396,7 +374,7 @@ export class LiveSession implements SpeakingSession {
           QuestionPlaybackEventV1Schema,
           input,
           "question playback",
-        ) as Playback;
+        );
         this.ensureCurrent(payload.turnId);
         const declaration = this.declarations.get(payload.turnId);
         if (!declaration || declaration.questionId !== payload.questionId)
@@ -448,7 +426,7 @@ export class LiveSession implements SpeakingSession {
           MicrophoneEventV1Schema,
           input,
           "microphone event",
-        ) as MicEvent;
+        );
         this.ensureCurrent(payload.turnId);
         if (payload.phase === "error")
           throw errors.injection("microphone playback failed");
@@ -489,7 +467,7 @@ export class LiveSession implements SpeakingSession {
           SubmissionEventV1Schema,
           input,
           "submission",
-        ) as Submission;
+        );
         this.ensureCurrent(payload.turnId);
         const declaration = this.declarations.get(payload.turnId);
         if (!declaration || declaration.questionId !== payload.questionId)
@@ -837,7 +815,7 @@ export class LiveSession implements SpeakingSession {
       });
       this.emit("session.finished", { artifact: draft.reportArtifact });
       const { report } = await this.persistReport("finished");
-      await this.closeBrowser(false);
+      await this.closeBrowser();
       return report;
     });
   async abort() {
@@ -884,7 +862,7 @@ export class LiveSession implements SpeakingSession {
       }
     }
     try {
-      await this.closeBrowser(false);
+      await this.closeBrowser();
     } catch (cleanupCause) {
       this.attachSuppressed(error, "browser", cleanupCause);
       this.console.push(
@@ -971,10 +949,9 @@ export class LiveSession implements SpeakingSession {
       "application/json",
     );
   }
-  private async closeBrowser(capture = true) {
+  private async closeBrowser() {
     if (this.closed) return;
     this.closed = true;
-    if (capture) await this.captureTrace();
     try {
       await this.context?.close();
     } finally {
@@ -987,7 +964,7 @@ export async function startSession(
   options: StartSessionOptions,
   onCreated?: (session: LiveSession) => void,
 ): Promise<LiveSession> {
-  return await LiveSession.start(
+  return LiveSession.start(
     { ...options, artifactRoot: resolve(options.artifactRoot) },
     liveBoundaries,
     onCreated,

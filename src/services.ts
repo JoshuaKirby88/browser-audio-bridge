@@ -12,14 +12,10 @@ import { analyzeSignature } from "./audio/oracle.js";
 import {
   errors,
   type AudioArtifact,
-  type Artifact,
-  type FailureSummary,
   type OracleResult,
   type SessionId,
   type SessionReport,
   SessionReportSchema,
-  type SubmissionResult,
-  type TimelineEvent,
   type TurnId,
 } from "./domain.js";
 
@@ -87,24 +83,9 @@ export class MicrophoneQueueFactory extends Context.Tag(
   { readonly create: () => SessionMicrophoneQueue }
 >() {}
 
-export interface ReportInput {
-  readonly protocolVersion: 1;
-  readonly sessionId: SessionId;
-  readonly status: "finished" | "failed";
-  readonly startedAt: string;
-  readonly finishedAt: string;
-  readonly events: readonly TimelineEvent[];
-  readonly artifacts: readonly Artifact[];
-  readonly turns: readonly SubmissionResult[];
-  readonly diagnostics: {
-    readonly console: readonly string[];
-    readonly networkFailures: readonly string[];
-  };
-  readonly failure?: FailureSummary;
-}
 export class ReportBuilder extends Context.Tag("ReportBuilder")<
   ReportBuilder,
-  { readonly build: (input: ReportInput) => SessionReport }
+  { readonly build: (input: SessionReport) => SessionReport }
 >() {}
 
 export const liveBoundaries = {

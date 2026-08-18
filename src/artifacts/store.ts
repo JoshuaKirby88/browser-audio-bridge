@@ -62,8 +62,8 @@ export class ArtifactStore {
       await this.hooks.beforeLink?.(temp);
       try {
         await link(temp, path);
-      } catch (cause: any) {
-        if (cause?.code !== "EEXIST") throw cause;
+      } catch (cause) {
+        if ((cause as NodeJS.ErrnoException).code !== "EEXIST") throw cause;
       }
       await chmod(path, 0o600);
     } catch (cause) {
@@ -109,7 +109,7 @@ export class ArtifactStore {
     )) as AudioArtifact;
   }
   async read(artifact: Artifact): Promise<Buffer> {
-    return await readFile(artifact.path);
+    return readFile(artifact.path);
   }
 }
 

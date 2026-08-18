@@ -3,7 +3,7 @@ import { parseCanonicalWav, SAMPLE_RATE } from "./wav.js";
 
 export const FREQUENCY_ALPHABET = [440, 554, 659, 784, 880, 988] as const;
 
-function power(
+function goertzelPower(
   samples: Int16Array,
   start: number,
   length: number,
@@ -22,7 +22,7 @@ function power(
   }
   return Math.max(1, q1 * q1 + q2 * q2 - coefficient * q1 * q2);
 }
-function active(samples: Int16Array): Int16Array {
+function trimSilence(samples: Int16Array): Int16Array {
   const frame = 2400;
   const threshold = 32767 * 0.01;
   let first = 0,
@@ -84,7 +84,7 @@ export function analyzeSignature(
       crossTurnMatch: false,
     };
   }
-  const samples = active(parseCanonicalWav(wav));
+  const samples = trimSilence(parseCanonicalWav(wav));
   const observed: number[] = [];
   const margins: number[] = [];
   // Locate each expected tone by thirds; gaps and encoder padding are tolerated after RMS trimming.
@@ -97,7 +97,7 @@ export function analyzeSignature(
     const start = Math.max(0, Math.floor(n * segment + (segment - window) / 2));
     const ranked = FREQUENCY_ALPHABET.map((f) => ({
       f,
-      p: power(samples, start, window, f),
+      p: goertzelPower(samples, start, window, f),
     })).sort((a, b) => b.p - a.p);
     observed.push(ranked[0]!.f);
     margins.push(10 * Math.log10(ranked[0]!.p / ranked[1]!.p));

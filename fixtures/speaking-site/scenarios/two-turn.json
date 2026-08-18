@@ -1,0 +1,8 @@
+{
+  "fixture": { "port": 4173 },
+  "turns": [
+    { "answerText": "fixture answer one", "frequencies": [440, 554, 659] },
+    { "answerText": "fixture answer two", "frequencies": [784, 880, 988] }
+  ],
+  "timeoutMs": 20000
+}

@@ -1,0 +1,5 @@
+{
+  "name": "@browser-audio-bridge/speaking-site",
+  "private": true,
+  "type": "module"
+}

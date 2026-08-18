@@ -1,0 +1,8 @@
+packages:
+  - fixtures/speaking-site
+
+overrides:
+  hono: 4.13.2
+
+allowBuilds:
+  esbuild: true

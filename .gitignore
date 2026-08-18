@@ -1,0 +1,14 @@
+node_modules/
+dist/
+/.artifacts/
+/artifacts/
+test-results/
+playwright-report/
+*.tgz
+*.log
+.env*
+!.env.example
+fixtures/speaking-site/uploads/
+fixtures/speaking-site/public/*.wav
+.scratch/
+coverage/

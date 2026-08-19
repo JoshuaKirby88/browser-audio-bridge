@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { errors } from "../domain.js";
 
 export interface ProcessEvidence {
@@ -75,7 +75,7 @@ export function runProcess(
 }
 
 export async function terminate(
-  child: import("node:child_process").ChildProcess | undefined,
+  child: ChildProcess | undefined,
 ): Promise<void> {
   if (!child || child.exitCode !== null) return;
   try {

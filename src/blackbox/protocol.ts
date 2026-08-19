@@ -110,8 +110,7 @@ export class BlackboxSessionDispatcher {
   private temporary = new Set<string>();
   private readonly offlineProviders: boolean;
   private readonly providers: BlackboxProviderServices;
-  private providerSynthesizer:
-    Promise<{ root: string; service: SpeechSynthesizerService }> | undefined;
+  private providerSynthesizer: Promise<SpeechSynthesizerService> | undefined;
   constructor(configuration: boolean | BlackboxProviderServices = false) {
     this.offlineProviders = configuration === true;
     this.providers = typeof configuration === "object" ? configuration : {};
@@ -240,12 +239,7 @@ export class BlackboxSessionDispatcher {
   async close(reason: HarnessError = errors.closed("client disconnected")) {
     await Promise.all([...this.sessions.values()].map((s) => s.cancel(reason)));
     this.sessions.clear();
-    await Promise.all(
-      [...this.temporary].map((path) =>
-        rm(path, { recursive: true, force: true }),
-      ),
-    );
-    this.temporary.clear();
+    await this.cleanupTemporary();
   }
   private async getSynthesizer(): Promise<
     SpeechSynthesizerService | undefined
@@ -257,19 +251,22 @@ export class BlackboxSessionDispatcher {
       this.temporary.add(root);
       const store = new ArtifactStore(root, asId.session("provider"));
       await store.initialize();
-      return { root, service: makeToneSpeechSynthesizer(store) };
+      return makeToneSpeechSynthesizer(store);
     })();
-    return (await this.providerSynthesizer).service;
+    return this.providerSynthesizer;
   }
   private async cleanupTemporaryIfIdle(): Promise<void> {
     if (this.sessions.size) return;
+    await this.cleanupTemporary();
+    this.providerSynthesizer = undefined;
+  }
+  private async cleanupTemporary(): Promise<void> {
     await Promise.all(
       [...this.temporary].map((path) =>
         rm(path, { recursive: true, force: true }),
       ),
     );
     this.temporary.clear();
-    this.providerSynthesizer = undefined;
   }
 }
 

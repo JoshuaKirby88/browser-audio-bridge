@@ -73,21 +73,23 @@ export async function doctorLoopback(
       }
     | undefined;
   try {
-    routes = await dependencyProbe(
+    const createdRoutes = await dependencyProbe(
       "pulse-loopback-routes",
       "verify module-null-sink is available and the Pulse server permits module loading",
       () => dependencies.createRoutes(id),
     );
-    recorder = dependencies.createRecorder(
-      routes.outputMonitor,
+    routes = createdRoutes;
+    const createdRecorder = dependencies.createRecorder(
+      createdRoutes.outputMonitor,
       resolve(root, "capture.raw"),
     );
+    recorder = createdRecorder;
     await dependencyProbe(
       "pulse-loopback-capture",
       "install parec and verify the Pulse monitor source can be recorded",
-      () => recorder!.start(),
+      () => createdRecorder.start(),
     );
-    const waiting = recorder.capture({
+    const waiting = createdRecorder.capture({
       timeoutMs: 8_000,
       thresholdDb: -40,
       prerollMs: 100,
@@ -102,7 +104,7 @@ export async function doctorLoopback(
     await dependencyProbe(
       "pulse-loopback-playback",
       "install paplay and verify the Pulse sink accepts real-time WAV playback",
-      () => dependencies.play(routes!.outputSink, signalPath),
+      () => dependencies.play(createdRoutes.outputSink, signalPath),
     );
     const clip = await dependencyProbe(
       "pulse-loopback-capture",

@@ -219,6 +219,16 @@ async function run() {
     await fixture?.close();
   };
   activeFinalizers.add(closeFixture);
+  const sessionLifecycle = {
+    started: (session: { cancel: (reason: HarnessError) => Promise<void> }) => {
+      sessionFinalizer = (reason) => session.cancel(reason);
+      activeFinalizers.add(sessionFinalizer);
+    },
+    finished: () => {
+      if (sessionFinalizer) activeFinalizers.delete(sessionFinalizer);
+      sessionFinalizer = undefined;
+    },
+  };
   let actual = url;
   try {
     if (scenario.fixture) {
@@ -236,31 +246,13 @@ async function run() {
             actual,
             scenario as Awaited<ReturnType<typeof readBlackboxScenario>>,
             resolve(artifacts),
-            {
-              started: (session) => {
-                sessionFinalizer = (reason) => session.cancel(reason);
-                activeFinalizers.add(sessionFinalizer);
-              },
-              finished: () => {
-                if (sessionFinalizer) activeFinalizers.delete(sessionFinalizer);
-                sessionFinalizer = undefined;
-              },
-            },
+            sessionLifecycle,
           )
         : await controlledApplication!.runScenario(
             actual,
             scenario as never,
             resolve(artifacts),
-            {
-              started: (session) => {
-                sessionFinalizer = (reason) => session.cancel(reason);
-                activeFinalizers.add(sessionFinalizer);
-              },
-              finished: () => {
-                if (sessionFinalizer) activeFinalizers.delete(sessionFinalizer);
-                sessionFinalizer = undefined;
-              },
-            },
+            sessionLifecycle,
           );
     output({ ok: true, report });
   } finally {

@@ -120,7 +120,7 @@ export class BrowserAudioSession {
     private readonly routes: PulseRoutes,
     private readonly recorder: RenderedOutputRecorder,
     private readonly microphone: SessionMicrophonePlayback,
-    private readonly controlledBrowser: BlackboxBrowser,
+    private readonly browser: BlackboxBrowser,
     private readonly defaultTimeout: number,
     private readonly redactor: SensitiveDataRedactor,
     private readonly codec: BlackboxRuntimeServices["codec"],
@@ -130,32 +130,7 @@ export class BrowserAudioSession {
     raw: unknown,
     services: BlackboxRuntimeServices,
   ): Promise<BrowserAudioSession> {
-    let input: DecodedStartSessionOptions;
-    try {
-      const decoded = decodeBlackboxExternal(
-        BlackboxStartSessionEffectSchema,
-        raw,
-      );
-      input = {
-        url: decoded.url,
-        artifactRoot: decoded.artifactRoot,
-        ...(decoded.timeoutMs !== undefined
-          ? { timeoutMs: decoded.timeoutMs }
-          : {}),
-        ...(decoded.additionalMicrophoneOrigins
-          ? {
-              additionalMicrophoneOrigins: [
-                ...decoded.additionalMicrophoneOrigins,
-              ],
-            }
-          : {}),
-      };
-    } catch (cause) {
-      throw errors.invalid("invalid black-box session options", {
-        cause: String(cause),
-      });
-    }
-    return this.startDecoded(input, services);
+    return this.startDecoded(decodeStartSessionOptions(raw), services);
   }
   static async startDecoded(
     input: DecodedStartSessionOptions,
@@ -301,7 +276,7 @@ export class BrowserAudioSession {
       startupFinished();
     }
   }
-  private op() {
+  private nextOperationId() {
     return asId.operation(`op-${++this.operation}-${randomUUID()}`);
   }
   private emit(
@@ -321,17 +296,17 @@ export class BrowserAudioSession {
       ...(detail ? { detail } : {}),
     });
   }
-  private ensure() {
+  private ensureRunning() {
     if (this.lifecycle._tag !== "running") throw errors.closed();
   }
   observe(): Effect.Effect<GenericPageObservation, HarnessError> {
     return Effect.tryPromise({
       try: async () => {
-        this.ensure();
-        const operationId = this.op();
+        this.ensureRunning();
+        const operationId = this.nextOperationId();
         try {
-          const p = this.controlledBrowser.page,
-            bytes = await p.screenshot({ type: "png" }),
+          const page = this.browser.page,
+            bytes = await page.screenshot({ type: "png" }),
             screenshot = await this.store.put(
               "screenshot",
               bytes,
@@ -339,7 +314,7 @@ export class BrowserAudioSession {
               undefined,
               { role: `observation-${operationId}` },
             );
-          const interactiveElements = await p
+          const interactiveElements = await page
             .locator("button, a[href], input, select, textarea, [role]")
             .evaluateAll((nodes) =>
               nodes.slice(0, 200).map((el) => ({
@@ -355,10 +330,13 @@ export class BrowserAudioSession {
               })),
             );
           const observation = {
-            url: this.redactor.redactUrl(p.url()),
-            title: await p.title(),
-            visibleText: (await p.locator("body").innerText()).slice(0, 50_000),
-            ariaSnapshot: (await p.locator("body").ariaSnapshot()).slice(
+            url: this.redactor.redactUrl(page.url()),
+            title: await page.title(),
+            visibleText: (await page.locator("body").innerText()).slice(
+              0,
+              50_000,
+            ),
+            ariaSnapshot: (await page.locator("body").ariaSnapshot()).slice(
               0,
               50_000,
             ),
@@ -390,9 +368,8 @@ export class BrowserAudioSession {
   act(raw: PageAction): Effect.Effect<ActionReceipt, HarnessError> {
     return Effect.tryPromise({
       try: async () => {
-        this.ensure();
-        const action = raw;
-        const operationId = this.op(),
+        this.ensureRunning();
+        const operationId = this.nextOperationId(),
           startedAt = new Date().toISOString();
         if (this.actionState._tag === "active")
           throw errors.action("a page action is already active", {
@@ -400,11 +377,11 @@ export class BrowserAudioSession {
           });
         this.actionState = { _tag: "active", operationId };
         try {
-          const evidenceAction = redactPageAction(this.redactor, action);
+          const evidenceAction = redactPageAction(this.redactor, raw);
           this.emit("page.actionStarted", operationId, {
             action: evidenceAction,
           });
-          await this.controlledBrowser.act(action, this.defaultTimeout);
+          await this.browser.act(raw, this.defaultTimeout);
           const endedAt = new Date().toISOString();
           this.emit("page.actionCompleted", operationId, {
             action: evidenceAction,
@@ -437,21 +414,17 @@ export class BrowserAudioSession {
   ): Effect.Effect<GenericPageObservation, HarnessError> {
     return Effect.tryPromise({
       try: async () => {
-        this.ensure();
-        const condition = raw;
-        const operationId = this.op();
-        await this.controlledBrowser.wait(
-          condition,
-          options.timeoutMs ?? this.defaultTimeout,
-        );
+        this.ensureRunning();
+        const operationId = this.nextOperationId();
+        await this.browser.wait(raw, options.timeoutMs ?? this.defaultTimeout);
         this.emit("page.conditionSatisfied", operationId, {
           condition:
-            condition.type === "url"
+            raw.type === "url"
               ? {
-                  ...condition,
-                  value: this.redactor.redactUrl(condition.value),
+                  ...raw,
+                  value: this.redactor.redactUrl(raw.value),
                 }
-              : condition,
+              : raw,
         });
         return await runBlackboxEffect(this.observe());
       },
@@ -470,7 +443,7 @@ export class BrowserAudioSession {
   ): Effect.Effect<AudioArtifact, HarnessError> {
     return Effect.tryPromise({
       try: async () => {
-        this.ensure();
+        this.ensureRunning();
         const options = {
             timeoutMs: 30_000,
             thresholdDb: -40,
@@ -479,7 +452,7 @@ export class BrowserAudioSession {
             maxClipMs: 30_000,
             ...(raw ?? {}),
           } as typeof BlackboxOutputWaitEffectSchema.Type,
-          operationId = this.op();
+          operationId = this.nextOperationId();
         if (this.outputState._tag === "active")
           throw errors.output("an output capture wait is already active", {
             operationId: this.outputState.operationId,
@@ -532,14 +505,14 @@ export class BrowserAudioSession {
   ): Effect.Effect<PlaybackReceipt, HarnessError> {
     return Effect.tryPromise({
       try: async () => {
-        this.ensure();
+        this.ensureRunning();
         const input = {
           prerollMs: 250,
           timeoutMs: 60_000,
           ...raw,
         } as Required<Pick<MicrophoneInput, "prerollMs" | "timeoutMs">> &
           MicrophoneInput;
-        const operationId = this.op();
+        const operationId = this.nextOperationId();
         if (this.microphoneState._tag === "active")
           throw errors.microphoneBusy("microphone playback is already active", {
             operationId: this.microphoneState.operationId,
@@ -616,7 +589,7 @@ export class BrowserAudioSession {
   finish(): Effect.Effect<BlackboxReport, HarnessError> {
     return Effect.tryPromise({
       try: async () => {
-        this.ensure();
+        this.ensureRunning();
         this.lifecycle = { _tag: "finishing" };
         try {
           await this.closeResources();
@@ -712,7 +685,7 @@ export class BrowserAudioSession {
       finishedAt: new Date().toISOString(),
       events: [...this.events],
       artifacts: [...this.store.artifacts],
-      diagnostics: this.controlledBrowser.diagnostics,
+      diagnostics: this.browser.diagnostics,
       routes: {
         outputSink: this.routes.outputSink,
         microphoneSink: this.routes.microphoneSink,
@@ -722,10 +695,10 @@ export class BrowserAudioSession {
   }
   private async closeResources() {
     const failures: unknown[] = [];
-    await this.microphone.close().catch((e) => failures.push(e));
-    await this.controlledBrowser.close().catch((e) => failures.push(e));
-    await this.recorder.close().catch((e) => failures.push(e));
-    await this.routes.release().catch((e) => failures.push(e));
+    await this.microphone.close().catch((error) => failures.push(error));
+    await this.browser.close().catch((error) => failures.push(error));
+    await this.recorder.close().catch((error) => failures.push(error));
+    await this.routes.release().catch((error) => failures.push(error));
     if (failures.length)
       throw errors.pulse("session teardown failed", {
         failures: failures.map(structuredCause),
@@ -826,15 +799,7 @@ async function persistStartupFailure(input: {
 export async function startBlackboxSession(
   options: unknown,
 ): Promise<BrowserAudioSession> {
-  let decoded: DecodedStartSessionOptions;
-  try {
-    decoded = decodeBlackboxExternal(BlackboxStartSessionEffectSchema, options);
-  } catch (cause) {
-    throw errors.invalid("invalid black-box session options", {
-      cause: String(cause),
-    });
-  }
-  return startDecodedBlackboxSession(decoded);
+  return startDecodedBlackboxSession(decodeStartSessionOptions(options));
 }
 export async function startDecodedBlackboxSession(
   options: DecodedStartSessionOptions,
@@ -842,32 +807,10 @@ export async function startDecodedBlackboxSession(
 ): Promise<BrowserAudioSession> {
   return runBlackboxEffect(
     Effect.gen(function* () {
-      const preflight = yield* BlackboxDependencyPreflight;
-      const pulse = yield* PulseAudioRouter;
-      const output = yield* RenderedOutputCapture;
-      const microphone = yield* MicrophonePlayback;
-      const browser = yield* BlackboxBrowserController;
-      const artifacts = yield* BlackboxArtifactFactory;
-      const codec = yield* BlackboxAudioCodec;
-      const redactors = yield* BlackboxRedactorFactory;
-      const reports = yield* BlackboxReportBuilder;
+      const services = yield* blackboxRuntimeServices;
       return yield* Effect.tryPromise({
         try: () =>
-          BrowserAudioSession.startDecoded(
-            options,
-            {
-              preflight,
-              pulse,
-              output,
-              microphone,
-              browser,
-              artifacts,
-              codec,
-              redactors,
-              reports,
-            },
-            onStarting,
-          ),
+          BrowserAudioSession.startDecoded(options, services, onStarting),
         catch: (cause) =>
           asHarnessError(cause, () =>
             errors.browser("black-box session startup failed", {
@@ -899,26 +842,7 @@ export class BrowserAudioHarness extends Context.Tag("BrowserAudioHarness")<
 export const BrowserAudioHarnessLive = Layer.effect(
   BrowserAudioHarness,
   Effect.gen(function* () {
-    const preflight = yield* BlackboxDependencyPreflight;
-    const pulse = yield* PulseAudioRouter;
-    const output = yield* RenderedOutputCapture;
-    const microphone = yield* MicrophonePlayback;
-    const browser = yield* BlackboxBrowserController;
-    const artifacts = yield* BlackboxArtifactFactory;
-    const codec = yield* BlackboxAudioCodec;
-    const redactors = yield* BlackboxRedactorFactory;
-    const reports = yield* BlackboxReportBuilder;
-    const services = {
-      preflight,
-      pulse,
-      output,
-      microphone,
-      browser,
-      artifacts,
-      codec,
-      redactors,
-      reports,
-    };
+    const services = yield* blackboxRuntimeServices;
     return BrowserAudioHarness.of({
       start: (options) =>
         Effect.acquireRelease(
@@ -936,6 +860,30 @@ export const BrowserAudioHarnessLive = Layer.effect(
     });
   }),
 ).pipe(Layer.provide(BlackboxRuntimeLive));
+
+const blackboxRuntimeServices = Effect.gen(function* () {
+  return {
+    preflight: yield* BlackboxDependencyPreflight,
+    pulse: yield* PulseAudioRouter,
+    output: yield* RenderedOutputCapture,
+    microphone: yield* MicrophonePlayback,
+    browser: yield* BlackboxBrowserController,
+    artifacts: yield* BlackboxArtifactFactory,
+    codec: yield* BlackboxAudioCodec,
+    redactors: yield* BlackboxRedactorFactory,
+    reports: yield* BlackboxReportBuilder,
+  } satisfies BlackboxRuntimeServices;
+});
+
+function decodeStartSessionOptions(raw: unknown): DecodedStartSessionOptions {
+  try {
+    return decodeBlackboxExternal(BlackboxStartSessionEffectSchema, raw);
+  } catch (cause) {
+    throw errors.invalid("invalid black-box session options", {
+      cause: String(cause),
+    });
+  }
+}
 
 function asHarnessError(
   cause: unknown,

@@ -21,34 +21,16 @@ export function createMcpServer(
     name: "browser-audio-bridge",
     version: "0.1.0",
   });
-  const entries: [BlackboxToolName, string][] = [
-    ["start_session", "Start an isolated black-box Chromium audio session"],
-    ["observe_page", "Observe accessible page state"],
-    ["act_on_page", "Perform a generic page action"],
-    ["wait_for_page", "Wait for a generic page condition"],
-    ["capture_site_audio", "Capture the next rendered speaker clip"],
-    [
-      "inject_microphone_audio",
-      "Play a WAV in real time into native microphone input",
-    ],
-    [
-      "speak_into_microphone",
-      "Synthesize and play speech using configured provider",
-    ],
-    [
-      "transcribe_audio",
-      "Transcribe a captured artifact using configured provider",
-    ],
-    ["finish_session", "Finish session and return evidence report"],
-  ];
-  for (const [name, description] of entries) {
+  for (const [name, [description, inputSchema]] of Object.entries(
+    blackboxTools,
+  ) as [BlackboxToolName, ToolDefinition][]) {
     server.registerTool(
       name,
       {
         description,
         // The MCP SDK currently requires Zod shapes. These deliberately only
         // preserve the transport object; Effect Schema owns domain decoding.
-        inputSchema: mcpAdapterSchemas[name],
+        inputSchema,
         outputSchema: z.object({}).passthrough(),
       },
       async (params: Record<string, unknown>) =>
@@ -58,40 +40,59 @@ export function createMcpServer(
   return server;
 }
 
-const unknown = () => z.unknown();
+const unknownInput = z.unknown();
 const transportObject = (shape: Record<string, z.ZodTypeAny>) =>
   z.object(shape).passthrough();
-const mcpAdapterSchemas: Record<BlackboxToolName, z.ZodTypeAny> = {
-  start_session: transportObject({
-    url: unknown(),
-    artifactRoot: unknown(),
-    timeoutMs: unknown().optional(),
-    additionalMicrophoneOrigins: unknown().optional(),
-  }),
-  observe_page: transportObject({ sessionId: unknown() }),
-  act_on_page: transportObject({ sessionId: unknown(), action: unknown() }),
-  wait_for_page: transportObject({
-    sessionId: unknown(),
-    condition: unknown(),
-    timeoutMs: unknown().optional(),
-  }),
-  capture_site_audio: transportObject({
-    sessionId: unknown(),
-    options: unknown().optional(),
-  }),
-  inject_microphone_audio: transportObject({
-    sessionId: unknown(),
-    input: unknown(),
-  }),
-  speak_into_microphone: transportObject({
-    sessionId: unknown(),
-    text: unknown(),
-  }),
-  transcribe_audio: transportObject({
-    sessionId: unknown(),
-    artifactId: unknown(),
-  }),
-  finish_session: transportObject({ sessionId: unknown() }),
+type ToolDefinition = readonly [string, z.ZodTypeAny];
+const blackboxTools: Record<BlackboxToolName, ToolDefinition> = {
+  start_session: [
+    "Start an isolated black-box Chromium audio session",
+    transportObject({
+      url: unknownInput,
+      artifactRoot: unknownInput,
+      timeoutMs: unknownInput.optional(),
+      additionalMicrophoneOrigins: unknownInput.optional(),
+    }),
+  ],
+  observe_page: [
+    "Observe accessible page state",
+    transportObject({ sessionId: unknownInput }),
+  ],
+  act_on_page: [
+    "Perform a generic page action",
+    transportObject({ sessionId: unknownInput, action: unknownInput }),
+  ],
+  wait_for_page: [
+    "Wait for a generic page condition",
+    transportObject({
+      sessionId: unknownInput,
+      condition: unknownInput,
+      timeoutMs: unknownInput.optional(),
+    }),
+  ],
+  capture_site_audio: [
+    "Capture the next rendered speaker clip",
+    transportObject({
+      sessionId: unknownInput,
+      options: unknownInput.optional(),
+    }),
+  ],
+  inject_microphone_audio: [
+    "Play a WAV in real time into native microphone input",
+    transportObject({ sessionId: unknownInput, input: unknownInput }),
+  ],
+  speak_into_microphone: [
+    "Synthesize and play speech using configured provider",
+    transportObject({ sessionId: unknownInput, text: unknownInput }),
+  ],
+  transcribe_audio: [
+    "Transcribe a captured artifact using configured provider",
+    transportObject({ sessionId: unknownInput, artifactId: unknownInput }),
+  ],
+  finish_session: [
+    "Finish session and return evidence report",
+    transportObject({ sessionId: unknownInput }),
+  ],
 };
 
 async function toolResult(

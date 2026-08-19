@@ -1,4 +1,4 @@
-export const BRIDGE_INIT_SCRIPT = `(() => {
+export const CONTROLLED_SITE_INIT_SCRIPT = `(() => {
   const PROTOCOL = 1;
   let activeTurn = null;
   const fail = (message) => Promise.reject(new Error(message));

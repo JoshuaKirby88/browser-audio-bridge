@@ -4,15 +4,17 @@ import { describe, expect, it } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createMcpServer } from "../../src/mcp/server.js";
-import { BRIDGE_INIT_SCRIPT } from "../../src/browser/init-script.js";
+import { CONTROLLED_SITE_INIT_SCRIPT } from "../../src/controlled-site/init-script.js";
 const run = promisify(execFile);
 describe("contracts", () => {
   it("documents the selective dynamic microphone wrapper", () => {
-    expect(BRIDGE_INIT_SCRIPT).toContain(
+    expect(CONTROLLED_SITE_INIT_SCRIPT).toContain(
       "!audio || (video !== undefined && video !== false)",
     );
-    expect(BRIDGE_INIT_SCRIPT).toContain("createMediaStreamDestination");
-    expect(BRIDGE_INIT_SCRIPT).toContain("context.currentTime + 0.25");
+    expect(CONTROLLED_SITE_INIT_SCRIPT).toContain(
+      "createMediaStreamDestination",
+    );
+    expect(CONTROLLED_SITE_INIT_SCRIPT).toContain("context.currentTime + 0.25");
   });
   it("exposes exactly eight MCP tools through the SDK", async () => {
     const server = createMcpServer();

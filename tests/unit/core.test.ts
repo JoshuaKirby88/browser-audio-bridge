@@ -26,7 +26,7 @@ import {
   type SessionState,
   type SynthesisError,
 } from "../../src/domain.js";
-import { reduce } from "../../src/session/reducer.js";
+import { reduce } from "../../src/controlled-site/reducer.js";
 import { runSessionEffect } from "../../src/session/harness.js";
 import type { SpeakingSession } from "../../src/session/harness.js";
 import {

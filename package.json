@@ -15,28 +15,37 @@
   },
   "exports": {
     ".": "./dist/index.js",
+    "./controlled-site": "./dist/controlled-site/index.js",
     "./mcp": "./dist/mcp/server.js",
-    "./providers": "./dist/providers/index.js"
+    "./providers": "./dist/providers/index.js",
+    "./fixture": {
+      "types": "./fixtures/speaking-site/server.d.ts",
+      "import": "./fixtures/speaking-site/server.js"
+    }
   },
   "files": [
     "dist",
     "fixtures/speaking-site/package.json",
     "fixtures/speaking-site/server.js",
+    "fixtures/speaking-site/server.d.ts",
     "fixtures/speaking-site/public/app.js",
     "fixtures/speaking-site/public/index.html",
+    "fixtures/speaking-site/controlled",
     "fixtures/speaking-site/scenarios/two-turn.json",
+    "fixtures/speaking-site/scenarios/blackbox-two-turn.json",
     "README.md",
     "LICENSE",
     "docs"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.build.json && node scripts/make-executable.mjs",
+    "build": "node scripts/clean-dist.mjs && tsc -p tsconfig.build.json && node scripts/make-executable.mjs",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit",
     "test": "vitest run --exclude 'tests/e2e/**'",
-    "test:e2e": "vitest run tests/e2e",
+    "test:e2e": "pnpm build && vitest run --no-file-parallelism tests/e2e/blackbox.test.ts tests/e2e/errors.test.ts tests/e2e/transport.test.ts tests/e2e/package.test.ts",
+    "test:e2e:controlled-regressions": "vitest run tests/e2e/two-turn.test.ts tests/e2e/revision-regressions.test.ts",
     "browser-audio-bridge": "tsx src/cli.ts"
   },
   "dependencies": {

@@ -1,0 +1,53 @@
+{
+  "fixture": { "port": 4173 },
+  "steps": [
+    { "method": "captureNextOutput", "options": { "timeoutMs": 10000 } },
+    {
+      "method": "act",
+      "action": {
+        "type": "click",
+        "locator": { "by": "role", "role": "button", "name": "Start recording" }
+      }
+    },
+    {
+      "method": "waitForPage",
+      "condition": { "type": "textPresent", "value": "Recording answer" }
+    },
+    { "method": "playMicrophone", "frequencies": [440, 659, 988] },
+    {
+      "method": "act",
+      "action": {
+        "type": "click",
+        "locator": { "by": "role", "role": "button", "name": "Stop recording" }
+      }
+    },
+    {
+      "method": "waitForPage",
+      "condition": { "type": "textPresent", "value": "Prompt 2 ready" }
+    },
+    { "method": "captureNextOutput", "options": { "timeoutMs": 10000 } },
+    {
+      "method": "act",
+      "action": {
+        "type": "click",
+        "locator": { "by": "role", "role": "button", "name": "Start recording" }
+      }
+    },
+    {
+      "method": "waitForPage",
+      "condition": { "type": "textPresent", "value": "Recording answer" }
+    },
+    { "method": "playMicrophone", "frequencies": [554, 784, 880] },
+    {
+      "method": "act",
+      "action": {
+        "type": "click",
+        "locator": { "by": "role", "role": "button", "name": "Stop recording" }
+      }
+    },
+    {
+      "method": "waitForPage",
+      "condition": { "type": "textPresent", "value": "Test complete" }
+    }
+  ]
+}

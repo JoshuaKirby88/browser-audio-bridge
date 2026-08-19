@@ -65,6 +65,15 @@ export async function normalizeAudio(
     parseCanonicalWav(bytes);
     return bytes;
   } catch (cause) {
+    if (
+      cause &&
+      typeof cause === "object" &&
+      (cause as NodeJS.ErrnoException).code === "ENOENT"
+    )
+      throw errors.dependency("ffmpeg executable is unavailable", {
+        check: "ffmpeg",
+        suggestion: "install FFmpeg with pcm_s16le WAV support",
+      });
     throw errors.conversion(
       `FFmpeg conversion failed: ${cause instanceof Error ? cause.message : String(cause)}`,
     );

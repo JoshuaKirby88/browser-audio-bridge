@@ -8,7 +8,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { toneWav } from "../../src/audio/wav.js";
 import { startFixture } from "../../src/fixture.js";
 import { readScenario, runScenario } from "../../src/application.js";
-import { createMcpServer } from "../../src/mcp/server.js";
+import { createControlledMcpServer } from "../../src/mcp/server.js";
 
 describe("two-turn browser audio bridge", () => {
   it("captures questions and records two isolated synthetic microphone answers", async () => {
@@ -107,7 +107,7 @@ describe("two-turn browser audio bridge", () => {
     await writeFile(answer1, toneWav([440, 554, 659]));
     await writeFile(answer2, toneWav([784, 880, 988]));
     const fixture = await startFixture(0);
-    const server = createMcpServer();
+    const server = await createControlledMcpServer();
     const client = new Client({ name: "e2e", version: "1" });
     const [clientTransport, serverTransport] =
       InMemoryTransport.createLinkedPair();

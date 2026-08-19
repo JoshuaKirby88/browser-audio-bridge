@@ -249,7 +249,7 @@ describe("audio", () => {
         }),
       ).rejects.toMatchObject({
         _tag: "AudioConversionError",
-        exitCode: 7,
+        exitCode: 8,
       });
   });
 });

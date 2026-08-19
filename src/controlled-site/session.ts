@@ -180,6 +180,11 @@ export class LiveSession implements SpeakingSession {
   private submissions = new Map<string, Submission>();
   private results: SubmissionResult[] = [];
   private closed = false;
+  private startupSettled = false;
+  private startupCancellation: HarnessError | undefined;
+  private readonly startupDone: Promise<void>;
+  private resolveStartup!: () => void;
+  private failureTask: Promise<void> | undefined;
   private redactor;
   private constructor(
     private readonly options: StartSessionOptions,
@@ -190,6 +195,9 @@ export class LiveSession implements SpeakingSession {
     this.store = boundaries.artifacts.create(options.artifactRoot, this.id);
     this.redactor = boundaries.redactor.create();
     this.microphoneQueue = boundaries.microphone.create();
+    this.startupDone = new Promise((resolveStartup) => {
+      this.resolveStartup = resolveStartup;
+    });
     registerProviderSessionPort(this, {
       createAnswerArtifact: (bytes, metadata) =>
         this.createAnswerArtifact(bytes, metadata),
@@ -212,14 +220,22 @@ export class LiveSession implements SpeakingSession {
       throw errors.dependency("Node.js 22 or newer is required");
     await boundaries.codec.preflight();
     const self = new LiveSession(decoded, boundaries);
-    await self.store.initialize();
+    // Register cancellation before initialization can expose the session
+    // directory. Signal handlers can now always persist/clean startup state.
     onCreated?.(self);
     try {
+      await self.store.initialize();
+      self.throwIfStartupCancelled();
       await self.launch();
+      self.throwIfStartupCancelled();
       return self;
     } catch (cause) {
-      await self.fail(cause);
-      throw cause;
+      const failure = self.startupCancellation ?? cause;
+      await self.fail(failure);
+      throw failure;
+    } finally {
+      self.startupSettled = true;
+      self.resolveStartup();
     }
   }
   private async createAnswerArtifact(
@@ -346,6 +362,7 @@ export class LiveSession implements SpeakingSession {
         page: this.page,
       } = await this.boundaries.browser.launch());
     } catch (cause) {
+      if (isHarnessError(cause)) throw cause;
       throw errors.browser(`Chromium launch failed: ${String(cause)}`);
     }
     await this.page.exposeBinding(
@@ -823,7 +840,12 @@ export class LiveSession implements SpeakingSession {
       await this.fail(errors.closed("session scope closed before finish"));
   }
   async cancel(error: HarnessError) {
+    this.startupCancellation ??= error;
+    if (!this.startupSettled) await this.startupDone;
     if (!this.closed) await this.fail(error);
+  }
+  private throwIfStartupCancelled() {
+    if (this.startupCancellation) throw this.startupCancellation;
   }
   private assertOpen() {
     if (
@@ -834,6 +856,10 @@ export class LiveSession implements SpeakingSession {
       throw errors.closed();
   }
   private async fail(cause: unknown) {
+    this.failureTask ??= this.failOnce(cause);
+    await this.failureTask;
+  }
+  private async failOnce(cause: unknown) {
     const error = isHarnessError(cause) ? cause : errors.browser(String(cause));
     if (this.state._tag !== "failed" && this.state._tag !== "finished") {
       try {
@@ -879,13 +905,23 @@ export class LiveSession implements SpeakingSession {
   ) {
     const context = error.context as Record<string, unknown>;
     const suppressed = Array.isArray(context.suppressed)
-      ? [...context.suppressed]
+      ? context.suppressed
       : [];
+    const structured = isHarnessError(cause)
+      ? {
+          tag: cause._tag,
+          message: this.redactor.redactText(cause.message),
+          context: cause.context,
+        }
+      : {
+          tag: cause instanceof Error ? cause.name : "Error",
+          message: this.redactor.redactText(
+            cause instanceof Error ? cause.message : String(cause),
+          ),
+        };
     suppressed.push({
       operation,
-      message: this.redactor.redactText(
-        cause instanceof Error ? cause.message : String(cause),
-      ),
+      ...structured,
     });
     context.suppressed = suppressed;
   }

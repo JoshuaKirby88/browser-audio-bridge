@@ -1,55 +1,65 @@
 # browser-audio-bridge
 
-`browser-audio-bridge` is a local-first speaking-test harness for agents and CI. It owns a headless Playwright Chromium process, captures question audio as immutable artifacts, and injects canonical WAV answers as fresh synthetic microphone streams. It does not depend on a desktop, sound card, T3 preview, cloud speech API, or credentials.
+A black-box, headless Linux browser-audio harness for coding agents and CI. It owns Playwright Chromium and two private PulseAudio-compatible null sinks. A target website needs **no integration code**: agents operate its ordinary accessible UI, capture what Chromium really rendered, and play WAV audio in real time into native `getUserMedia()`.
 
-The controlled-site v1 path is production-shaped: the example site plays an HTTP audio response and records only through `getUserMedia()` → `MediaRecorder` → HTTP upload → rendered result. The harness replaces the physical microphone at the page boundary; it does not bypass recording or upload.
+## Requirements
 
-## Prerequisites and install
-
-- Linux with Node.js 22 or later
-- pnpm through Corepack
-- `ffmpeg` on `PATH`
-- Playwright's pinned Chromium
+- Linux and Node.js 22+
+- pnpm and Playwright's pinned Chromium
+- PulseAudio 17 or `pipewire-pulse`
+- `pactl`, `parec`, `paplay`, and FFmpeg
 
 ```bash
-corepack pnpm install --frozen-lockfile
+pnpm install --frozen-lockfile
 pnpm exec playwright install chromium
-pnpm browser-audio-bridge doctor --json
+pnpm build
+node dist/cli.js doctor --json --loopback
 ```
 
-Internal audio is mono PCM16 little-endian WAV at 48 kHz. Browser-produced WebM/Opus is normalized through FFmpeg, invoked with an argument array and a deadline.
+The loopback doctor creates disposable routes, records and plays a known signal, verifies it numerically, unloads only its module IDs, and checks that Pulse defaults are unchanged.
 
-## Quick fixture run
+## Agent loop
+
+Black-box is the default CLI and MCP mode:
+
+```text
+start_session → capture_site_audio → observe_page → act_on_page
+              → wait_for_page → inject_microphone_audio → finish_session
+```
+
+Locators support role/name, label, visible text, placeholder, and explicit CSS. Actions support click, fill, press, select, check, uncheck, and navigate. Conditions support URL, visible/hidden/enabled/disabled, text present/absent, and network idle. Arbitrary JavaScript is not accepted.
 
 ```bash
-pnpm browser-audio-bridge run \
+node dist/cli.js run \
   --url http://127.0.0.1:4173 \
-  --scenario fixtures/speaking-site/scenarios/two-turn.json \
-  --artifacts .artifacts/acceptance
+  --scenario fixtures/speaking-site/scenarios/blackbox-two-turn.json \
+  --artifacts .artifacts/example
 ```
 
-Scenarios opt into the bundled fixture explicitly with `"fixture": { "port": 4173 }`; `run` then starts and stops that server itself. The fixture is included in the published tarball. A successful run prints one result object from the binary and leaves a private, content-addressed session directory under the chosen artifact root. See [the CLI and MCP guide](docs/cli-and-mcp.md) and [controlled-site protocol](docs/controlled-site-v1.md).
+See [CLI and MCP usage](docs/cli-and-mcp.md). The fixture is an ordinary two-question app using `<audio>`, native `getUserMedia`, `MediaRecorder`, and POST uploads. It contains no harness symbol, binding, selector contract, test IDs, or downloadable recording endpoint.
 
-## Commands
+## Evidence, security, and cleanup
 
-- `doctor --json`: verify Node, FFmpeg, and the pinned Chromium by launching it.
-- `run --url URL --scenario FILE --artifacts ABS_OR_REL_PATH`: execute a bounded scenario.
-- `session --stdio`: accept newline-delimited JSON session commands.
-- `mcp --stdio`: expose eight MCP tools over standard input/output.
-- `clean --root ARTIFACT_ROOT --artifacts SPECIFIC_SESSION_DIR --older-than DURATION`: remove one bounded session target (unsafe targets are rejected).
+Every lifecycle, observation, action, condition, rendered-output clip, and microphone playback receives a monotonically ordered generic event. WAV clips, screenshots, and reports are immutable SHA-256-addressed files with private `0700` directories and `0600` files. Reports say only what was rendered, played, or observed; they do not infer questions, answers, submissions, or correctness.
 
-The process exits `0` for success. Stable failure codes are documented in [the CLI guide](docs/cli-and-mcp.md). Diagnostics go to stderr; protocol results go to stdout. When launched through a package-manager script, the package manager may add its own lifecycle banner—invoke `dist/cli.js` directly when stdout must contain only JSON.
+Each session creates unique output and microphone sinks. Only the Chromium child receives `PULSE_SINK` and `PULSE_SOURCE`; the parent environment and server defaults are untouched. Subprocesses use argument arrays. Success, failure, disconnect, `SIGINT`, and `SIGTERM` close Chromium/capture processes, delete raw spools, and unload exactly the owned module IDs.
 
-## Development
+## Controlled-site migration
+
+The former cooperative driver is compatibility-only. Import it from `browser-audio-bridge/controlled-site` or pass `--mode controlled`. It is never selected as a fallback and its protocol is not required by black-box mode. See [controlled-site-v1.md](docs/controlled-site-v1.md).
+
+## Verification
 
 ```bash
 pnpm format:check
 pnpm lint
 pnpm typecheck
 pnpm test
-pnpm test:e2e
 pnpm build
+node dist/cli.js doctor --json --loopback
+pnpm test:e2e
+pnpm test:e2e:controlled-regressions
 pnpm pack --dry-run
 ```
 
-Version 1 intentionally defers cloud TTS/STT adapters, realtime speech, and PulseAudio/PipeWire black-box routing. The provider seams are independent and optional; deterministic tone synthesis and checksum-manifest recognition are included for offline tests.
+Troubleshooting: doctor names the failed check. Install Pulse client utilities if `pactl`/`parec`/`paplay` is missing; start the user Pulse server if `pactl info` fails; install Playwright Chromium if launch fails; and install FFmpeg with the codecs needed to normalize target recordings.

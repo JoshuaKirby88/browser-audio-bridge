@@ -1,66 +1,53 @@
-# CLI, session protocol, and MCP
+# CLI, NDJSON, and MCP
 
-## Batch scenario
+Black-box mode is the default. The target is not modified and must already be running unless the scenario explicitly names the packaged fixture.
 
-```json
-{
-  "turns": [
-    { "answerText": "answer one", "frequencies": [440, 554, 659] },
-    { "answerPath": "/absolute/answer.wav", "frequencies": [784, 880, 988] }
-  ],
-  "timeoutMs": 20000
-}
+## Batch CLI
+
+```bash
+browser-audio-bridge doctor --json --loopback
+browser-audio-bridge run --url https://target.example \
+  --scenario /absolute/path/scenario.json --artifacts /absolute/path/runs
 ```
 
-`answerPath` is provider-neutral. `answerText` in the offline fixture selects an explicitly listed deterministic tone signature; it is retained as metadata and does not call a cloud provider. All waits are bounded.
+Scenarios contain generic `observe`, `act`, `waitForPage`, `captureNextOutput`, and `playMicrophone` steps. Microphone steps accept a local path; the packaged deterministic fixture may use `frequencies` to create an offline proof signal.
 
-## Newline-delimited session protocol
+## NDJSON
 
-Run `browser-audio-bridge session --stdio`. Add `--offline-providers` to configure deterministic tone synthesis and fixture-manifest recognition. Send one JSON command per line:
+```bash
+browser-audio-bridge session --stdio
+```
 
 ```json
-{"id":"1","method":"start","params":{"url":"http://127.0.0.1:4173","artifactRoot":"/tmp/audio-artifacts"}}
+{"id":"1","method":"start","params":{"url":"https://target.example","artifactRoot":"/tmp/runs"}}
 {"id":"2","method":"observe","params":{"sessionId":"session-..."}}
-{"id":"3","method":"waitForQuestion","params":{"sessionId":"session-..."}}
-{"id":"4","method":"answerAudio","params":{"sessionId":"session-...","audioPath":"/tmp/answer.wav","expectedFrequencies":[440,554,659]}}
-{"id":"5","method":"waitForResult","params":{"sessionId":"session-..."}}
+{"id":"3","method":"captureNextOutput","params":{"sessionId":"session-...","options":{"timeoutMs":30000}}}
+{"id":"4","method":"act","params":{"sessionId":"session-...","action":{"type":"click","locator":{"by":"role","role":"button","name":"Record"}}}}
+{"id":"5","method":"playMicrophone","params":{"sessionId":"session-...","input":{"path":"/absolute/answer.wav"}}}
 {"id":"6","method":"finish","params":{"sessionId":"session-..."}}
 ```
 
-Responses echo `id` and contain either `{ "ok": true, "result": ... }` or `{ "ok": false, "error": { "tag", "message", "context" } }`. Audio crosses this boundary by path/artifact reference, never unbounded base64. `answerText` and `transcribe` return a provider error unless the embedding process explicitly configures their independent services.
+One JSON result is emitted per line and diagnostics stay on stderr. Audio crosses the boundary by session artifact ID or validated local path, never base64.
+Microphone playback invokes `paplay --device=<private sink> --latency-msec=50 <canonical WAV path>` and waits for its complete subprocess exit evidence; it never streams raw PCM on stdin.
+The caller's `timeoutMs` is a hard upper bound for preroll, real-time clip playback, and process cleanup together. Inputs are rejected before `paplay` starts when their decoded WAV duration cannot fit that deadline (or exceeds the 120-second clip cap), so increasing the timeout or shortening the file is explicit rather than silently overrunning an agent call.
 
 ## MCP
-
-Example Codex-compatible server configuration:
 
 ```json
 {
   "mcpServers": {
     "browser-audio": {
-      "command": "browser-audio-bridge",
-      "args": ["mcp", "--stdio", "--offline-providers"]
+      "command": "node",
+      "args": ["/absolute/browser-audio-bridge/dist/cli.js", "mcp", "--stdio"]
     }
   }
 }
 ```
 
-Tools are `start_session`, `observe_page`, `wait_for_question`, `queue_microphone_audio`, `speak_into_microphone`, `transcribe_audio`, `wait_for_submission_result`, and `finish_session`. The MCP layer validates with Zod at the SDK boundary and delegates to the same application dispatcher. It contains no browser, queue, FFmpeg, or report logic.
+Core tools are `start_session`, `observe_page`, `act_on_page`, `wait_for_page`, `capture_site_audio`, `inject_microphone_audio`, and `finish_session`. `speak_into_microphone` and `transcribe_audio` compose optional providers; add `--offline-providers` for credential-free deterministic adapters.
 
-## Exit codes
+All waits are bounded. Locator ambiguity and absence are explicit errors. Failed Pulse preflight never falls back to fake media, Web Audio injection, HTTP audio capture, or controlled mode.
 
-|    Code | Category                              |
-| ------: | ------------------------------------- |
-|       2 | invalid input                         |
-|       3 | dependency unavailable                |
-|       4 | browser/navigation/observation        |
-|       5 | protocol/correlation                  |
-|       6 | question capture/playback             |
-|       7 | audio validation/conversion/injection |
-|       8 | submission/audio mismatch             |
-|       9 | artifact/report persistence           |
-|      10 | optional synthesis/transcription      |
-|      11 | bounded operation timeout             |
-|      12 | closed or unknown session             |
-| 130/143 | SIGINT/SIGTERM                        |
+For legacy cooperative sessions, explicitly pass `--mode controlled`; that server registers only the legacy vocabulary.
 
-The CLI itself writes one JSON value to stdout. Progress belongs on stderr. Signals close active sessions and their browser scopes before exiting.
+The ordinary demo site is also an importable Node fixture. `import { startSpeakingFixture } from "browser-audio-bridge/fixture"` returns an isolated controller with `url`, `getUploads()`, and `close()`. Upload bytes remain in process memory and black-box browser requests to `/uploaded/*` always return 404.

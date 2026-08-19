@@ -7,10 +7,11 @@
   <body>
     <main>
       <h1>Speaking test</h1>
-      <p id="status">Starting…</p>
-      <audio id="question"></audio
-      ><button id="record" type="button">Record answer</button>
-      <ol id="results"></ol>
+      <p aria-live="polite">Starting…</p>
+      <audio></audio>
+      <button type="button">Start recording</button>
+      <button type="button">Replay prompt</button>
+      <ol aria-label="Recorded answers"></ol>
     </main>
     <script type="module" src="/public/app.js"></script>
   </body>

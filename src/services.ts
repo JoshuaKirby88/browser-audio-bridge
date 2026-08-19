@@ -95,6 +95,8 @@ export const liveBoundaries = {
       try {
         browser = await chromium.launch({
           headless: true,
+          handleSIGINT: false,
+          handleSIGTERM: false,
           args: [
             "--autoplay-policy=no-user-gesture-required",
             "--disable-features=AudioServiceOutOfProcess",

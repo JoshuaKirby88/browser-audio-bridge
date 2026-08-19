@@ -3,12 +3,23 @@ import { createInterface } from "node:readline";
 import { rm, stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import { chromium } from "playwright";
-import { ffmpegAvailable } from "./audio/codec.js";
-import { runScenario, readScenario } from "./application.js";
+import { ffmpegAvailable, normalizeAudio } from "./audio/codec.js";
+import { parseCanonicalWav } from "./audio/wav.js";
 import { startFixture } from "./fixture.js";
 import { errors, isHarnessError, type HarnessError } from "./domain.js";
-import { CommandSchema, SessionDispatcher, type Command } from "./protocol.js";
 import { assertSafeCleanup } from "./artifacts/store.js";
+import {
+  pulsePreflight,
+  releaseAllOwnedPulseRoutes,
+} from "./blackbox/pulse/router.js";
+import { runProcess } from "./blackbox/process.js";
+import { doctorLoopback } from "./blackbox/doctor.js";
+import {
+  readBlackboxScenario,
+  runBlackboxScenario,
+} from "./blackbox/application.js";
+import { cancelAllBlackboxResources } from "./blackbox/session.js";
+import { BlackboxSessionDispatcher } from "./blackbox/protocol.js";
 
 const args = process.argv.slice(2);
 const command = args[0];
@@ -19,9 +30,59 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
     if (handlingSignal) return;
     handlingSignal = true;
     const error = errors.interrupted(signal);
-    void Promise.allSettled(
-      [...activeFinalizers].map((close) => close(error)),
-    ).finally(() => process.exit(error.exitCode));
+    const keepAlive = setInterval(() => undefined, 1000);
+    void (async () => {
+      const settled = await Promise.allSettled([
+        ...[...activeFinalizers].map((close) => close(error)),
+        cancelAllBlackboxResources(error),
+      ]);
+      settled.push(
+        await releaseAllOwnedPulseRoutes().then(
+          (): PromiseSettledResult<void> => ({
+            status: "fulfilled",
+            value: undefined,
+          }),
+          (reason): PromiseSettledResult<void> => ({
+            status: "rejected",
+            reason,
+          }),
+        ),
+      );
+      const context = error.context as Record<string, unknown>;
+      const suppressed = Array.isArray(context.suppressed)
+        ? [...context.suppressed]
+        : [];
+      for (const result of settled) {
+        if (result.status !== "rejected") continue;
+        const reason = result.reason;
+        suppressed.push(
+          isHarnessError(reason)
+            ? {
+                operation: "signal-finalizer",
+                tag: reason._tag,
+                message: reason.message,
+                context: reason.context,
+              }
+            : {
+                operation: "signal-finalizer",
+                tag: reason instanceof Error ? reason.name : "Error",
+                message:
+                  reason instanceof Error ? reason.message : String(reason),
+              },
+        );
+      }
+      if (suppressed.length) {
+        context.suppressed = suppressed;
+        process.stderr.write(
+          `${JSON.stringify({ tag: error._tag, message: error.message, suppressed })}\n`,
+        );
+      }
+      return error.exitCode;
+    })()
+      .then((exitCode) => process.exit(exitCode))
+      .finally(() => {
+        clearInterval(keepAlive);
+      });
   });
 }
 function option(name: string) {
@@ -56,29 +117,86 @@ function failure(error: unknown) {
 }
 
 async function doctor() {
-  const checks: any = {
+  const nodeOk = Number(process.versions.node.split(".")[0]) >= 22;
+  type DoctorCheck = { ok: boolean; [key: string]: unknown };
+  const checks: {
+    platform: DoctorCheck;
+    node: DoctorCheck;
+    ffmpeg: DoctorCheck;
+    chromium: DoctorCheck;
+    pulse: DoctorCheck;
+    loopback?: DoctorCheck;
+  } = {
+    platform: {
+      ok: process.platform === "linux",
+      value: process.platform,
+      ...(process.platform !== "linux"
+        ? {
+            suggestion:
+              "run black-box mode on Linux with PulseAudio or pipewire-pulse",
+            check: "platform",
+          }
+        : {}),
+    },
     node: {
-      ok: Number(process.versions.node.split(".")[0]) >= 22,
+      ok: nodeOk,
       version: process.versions.node,
+      ...(!nodeOk
+        ? { suggestion: "install Node.js 22 or newer", check: "node" }
+        : {}),
     },
     ffmpeg: { ok: false },
     chromium: { ok: false, path: chromium.executablePath() },
+    pulse: { ok: false },
   };
   try {
-    checks.ffmpeg = { ok: true, version: await ffmpegAvailable() };
+    checks.ffmpeg = await ffmpegProbe();
   } catch (e) {
-    checks.ffmpeg = { ok: false, error: String(e) };
+    checks.ffmpeg = {
+      ok: false,
+      error: doctorError(e),
+      suggestion: "install FFmpeg with WAV/PCM conversion support",
+    };
+  }
+  try {
+    checks.pulse = { ok: true, ...(await pulsePreflight()) };
+  } catch (e) {
+    checks.pulse = {
+      ok: false,
+      error: isHarnessError(e)
+        ? { tag: e._tag, message: e.message, context: e.context }
+        : String(e),
+    };
+  }
+  if (args.includes("--loopback") && checks.pulse.ok) {
+    try {
+      checks.loopback = await doctorLoopback();
+    } catch (e) {
+      checks.loopback = {
+        ok: false,
+        error: isHarnessError(e)
+          ? { tag: e._tag, message: e.message, context: e.context }
+          : String(e),
+      };
+    }
   }
   try {
     const browser = await chromium.launch({ headless: true });
     await browser.close();
     checks.chromium.ok = true;
   } catch (e) {
-    checks.chromium.error = String(e);
+    checks.chromium.error = doctorError(e);
+    checks.chromium.suggestion =
+      "run `pnpm exec playwright install chromium` for this package version";
   }
-  const ok = Object.values(checks).every((c: any) => c.ok);
+  const ok = Object.values(checks).every((check) => check.ok);
   output({ ok, checks });
   if (!ok) process.exitCode = 3;
+}
+function doctorError(error: unknown): unknown {
+  return isHarnessError(error)
+    ? { tag: error._tag, message: error.message, context: error.context }
+    : { message: error instanceof Error ? error.message : String(error) };
 }
 async function run() {
   const url = option("--url"),
@@ -86,16 +204,20 @@ async function run() {
     artifacts = option("--artifacts");
   if (!url || !scenarioPath || !artifacts)
     throw errors.invalid("run requires --url, --scenario, and --artifacts");
-  const scenario = await readScenario(scenarioPath);
+  const mode = option("--mode") ?? "blackbox";
+  if (mode !== "blackbox" && mode !== "controlled")
+    throw errors.mode("mode must be blackbox or controlled");
+  const controlledApplication =
+    mode === "controlled" ? await import("./application.js") : undefined;
+  const scenario =
+    mode === "blackbox"
+      ? await readBlackboxScenario(scenarioPath)
+      : await controlledApplication!.readScenario(scenarioPath);
   let fixture: Awaited<ReturnType<typeof startFixture>> | undefined;
-  let activeSession: import("./session/harness.js").LiveSession | undefined;
-  const closeSession = async (reason: HarnessError) => {
-    await activeSession?.cancel(reason);
-  };
+  let sessionFinalizer: ((reason: HarnessError) => Promise<void>) | undefined;
   const closeFixture = async () => {
     await fixture?.close();
   };
-  activeFinalizers.add(closeSession);
   activeFinalizers.add(closeFixture);
   let actual = url;
   try {
@@ -103,41 +225,80 @@ async function run() {
       const parsed = new URL(url);
       fixture = await startFixture(
         scenario.fixture.port ?? Number(parsed.port || 0),
+        undefined,
+        mode,
       );
       actual = fixture.url;
     }
-    const report = await runScenario(actual, scenario, resolve(artifacts), {
-      started: (session) => {
-        activeSession = session;
-      },
-      finished: () => {
-        activeSession = undefined;
-      },
-    });
+    const report =
+      mode === "blackbox"
+        ? await runBlackboxScenario(
+            actual,
+            scenario as Awaited<ReturnType<typeof readBlackboxScenario>>,
+            resolve(artifacts),
+            {
+              started: (session) => {
+                sessionFinalizer = (reason) => session.cancel(reason);
+                activeFinalizers.add(sessionFinalizer);
+              },
+              finished: () => {
+                if (sessionFinalizer) activeFinalizers.delete(sessionFinalizer);
+                sessionFinalizer = undefined;
+              },
+            },
+          )
+        : await controlledApplication!.runScenario(
+            actual,
+            scenario as never,
+            resolve(artifacts),
+            {
+              started: (session) => {
+                sessionFinalizer = (reason) => session.cancel(reason);
+                activeFinalizers.add(sessionFinalizer);
+              },
+              finished: () => {
+                if (sessionFinalizer) activeFinalizers.delete(sessionFinalizer);
+                sessionFinalizer = undefined;
+              },
+            },
+          );
     output({ ok: true, report });
   } finally {
     await fixture?.close();
-    activeFinalizers.delete(closeSession);
+    if (sessionFinalizer) activeFinalizers.delete(sessionFinalizer);
     activeFinalizers.delete(closeFixture);
   }
 }
 async function stdio(mcp = false) {
+  const mode = option("--mode") ?? "blackbox";
+  if (mode !== "blackbox" && mode !== "controlled")
+    throw errors.mode("mode must be blackbox or controlled");
   if (mcp) {
-    let dispatcher: SessionDispatcher | undefined;
+    let dispatcher:
+      { close: (reason?: HarnessError) => Promise<void> } | undefined;
     const close = async (reason: HarnessError) => {
       await dispatcher?.close(reason);
     };
     activeFinalizers.add(close);
     await import("./mcp/server.js").then((m) =>
-      m.runMcpServer((value) => {
-        dispatcher = value;
-      }, args.includes("--offline-providers")),
+      m.runMcpServer(
+        (value) => {
+          dispatcher = value;
+        },
+        args.includes("--offline-providers"),
+        mode,
+      ),
     );
     return;
   }
-  const dispatcher = new SessionDispatcher(
-    args.includes("--offline-providers"),
-  );
+  const controlledProtocol =
+    mode === "controlled" ? await import("./protocol.js") : undefined;
+  const dispatcher =
+    mode === "controlled"
+      ? new controlledProtocol!.SessionDispatcher(
+          args.includes("--offline-providers"),
+        )
+      : new BlackboxSessionDispatcher(args.includes("--offline-providers"));
   const close = async (reason: HarnessError) => {
     await dispatcher.close(reason);
   };
@@ -145,11 +306,26 @@ async function stdio(mcp = false) {
   const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
   for await (const line of rl) {
     if (!line.trim()) continue;
-    let input: Command | undefined;
+    let input:
+      | {
+          id?: string | undefined;
+          method: string;
+          params?: Record<string, unknown> | undefined;
+        }
+      | undefined;
     try {
-      input = CommandSchema.parse(JSON.parse(line));
-      const result = await dispatcher.dispatch(input);
-      output({ id: input.id, ok: true, result });
+      const json = JSON.parse(line);
+      if (mode === "controlled") {
+        const parsed = controlledProtocol!.CommandSchema.parse(json);
+        input = parsed;
+        const result = await dispatcher.dispatch(parsed);
+        output({ id: parsed.id, ok: true, result });
+      } else {
+        input =
+          json && typeof json === "object" ? (json as typeof input) : undefined;
+        const result = await dispatcher.dispatch(json);
+        output({ id: input?.id, ok: true, result });
+      }
     } catch (error) {
       const e = isHarnessError(error)
         ? error
@@ -163,6 +339,42 @@ async function stdio(mcp = false) {
   }
   await dispatcher.close();
   activeFinalizers.delete(close);
+}
+async function ffmpegProbe() {
+  const { mkdtemp, readFile, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const root = await mkdtemp(resolve(tmpdir(), "bab-ffmpeg-probe-"));
+  const source = resolve(root, "probe.wav");
+  try {
+    const version = await ffmpegAvailable();
+    await runProcess(
+      "ffmpeg",
+      [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:duration=0.1:sample_rate=44100",
+        "-ac",
+        "2",
+        source,
+      ],
+      { timeoutMs: 5000 },
+    );
+    parseCanonicalWav(await normalizeAudio(await readFile(source)));
+    return { ok: true, version, normalization: "mono PCM16 48 kHz" };
+  } catch (cause) {
+    throw errors.dependency("FFmpeg normalization probe failed", {
+      check: "ffmpeg-normalization",
+      suggestion: "install FFmpeg with WAV/PCM conversion support",
+      cause: String(cause),
+    });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 }
 function duration(value: string): number {
   const match = /^(\d+)(ms|s|m|h|d)$/.exec(value);

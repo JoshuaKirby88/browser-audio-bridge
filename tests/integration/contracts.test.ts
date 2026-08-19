@@ -16,7 +16,7 @@ describe("contracts", () => {
     );
     expect(CONTROLLED_SITE_INIT_SCRIPT).toContain("context.currentTime + 0.25");
   });
-  it("exposes exactly eight MCP tools through the SDK", async () => {
+  it("exposes the generic black-box MCP tools by default", async () => {
     const server = createMcpServer();
     const client = new Client({ name: "test", version: "1" });
     const [ct, st] = InMemoryTransport.createLinkedPair();
@@ -24,14 +24,15 @@ describe("contracts", () => {
     const listed = await client.listTools();
     expect(listed.tools.map((t) => t.name).sort()).toEqual(
       [
+        "act_on_page",
+        "capture_site_audio",
         "finish_session",
+        "inject_microphone_audio",
         "observe_page",
-        "queue_microphone_audio",
         "speak_into_microphone",
         "start_session",
         "transcribe_audio",
-        "wait_for_question",
-        "wait_for_submission_result",
+        "wait_for_page",
       ].sort(),
     );
     await client.close();

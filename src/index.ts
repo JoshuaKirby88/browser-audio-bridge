@@ -1,11 +1,4 @@
-export {
-  SpeakingHarness,
-  SpeakingHarnessLive,
-  type SpeakingSession,
-  type StartSessionOptions,
-  type WaitOptions,
-  type AnswerAudioInput,
-} from "./session/harness.js";
+export * from "./blackbox/index.js";
 export type {
   SessionId,
   TurnId,

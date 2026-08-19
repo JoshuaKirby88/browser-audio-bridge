@@ -1,6 +1,7 @@
 import { execFile, spawn } from "node:child_process";
 import http from "node:http";
 import {
+  chmod,
   mkdtemp,
   readFile,
   readdir,
@@ -22,12 +23,18 @@ import {
   runSessionEffect,
   SpeakingHarness,
   SpeakingHarnessLive,
+  LiveSession,
   startSession,
 } from "../../src/session/harness.js";
 import { toneWav } from "../../src/audio/wav.js";
 import { SessionDispatcher } from "../../src/protocol.js";
 import { ArtifactStore } from "../../src/artifacts/store.js";
 import { createSessionAnswerArtifact } from "../../src/session/provider-port.js";
+import {
+  ArtifactStoreFactory,
+  BrowserController,
+  liveBoundaries,
+} from "../../src/services.js";
 const execute = promisify(execFile);
 
 async function waitFor<T>(
@@ -67,6 +74,8 @@ function stdioClient(offline = true) {
       resolve("src/cli.ts"),
       "mcp",
       "--stdio",
+      "--mode",
+      "controlled",
       ...(offline ? ["--offline-providers"] : []),
     ],
     cwd: process.cwd(),
@@ -469,7 +478,11 @@ describe("review regression probes", () => {
         arguments: { url: fixture.url, artifactRoot: root, timeoutMs: 20000 },
       });
       expect(response.isError).not.toBe(true);
-      process.kill(transport.pid!, "SIGINT");
+      const childPid = transport.pid;
+      expect(childPid).toBeTypeOf("number");
+      expect(childPid).toBeGreaterThan(1);
+      expect(childPid).not.toBe(process.pid);
+      process.kill(childPid!, "SIGINT");
       const report = await failedReport(root);
       expect(report.failure.tag).toBe("InterruptedError");
     } finally {
@@ -478,6 +491,188 @@ describe("review regression probes", () => {
       await rm(root, { recursive: true, force: true });
     }
   }, 20000);
+
+  it("startup cancellation waits for durable failed-report publication", async () => {
+    const root = await mkdtemp(join(tmpdir(), "bab-startup-finalizer-"));
+    let session: LiveSession | undefined;
+    let rejectLaunch!: (cause: unknown) => void;
+    let releaseReport!: () => void;
+    let announceReport!: () => void;
+    const launch = new Promise<never>((_, reject) => {
+      rejectLaunch = reject;
+    });
+    const reportPaused = new Promise<void>((resolvePause) => {
+      announceReport = resolvePause;
+    });
+    const reportRelease = new Promise<void>((resolveRelease) => {
+      releaseReport = resolveRelease;
+    });
+    let paused = false;
+    const boundaries = {
+      ...liveBoundaries,
+      browser: BrowserController.of({ launch: () => launch }),
+      codec: { ...liveBoundaries.codec, preflight: async () => "injected" },
+      artifacts: ArtifactStoreFactory.of({
+        create: (artifactRoot, sessionId) =>
+          new ArtifactStore(artifactRoot, sessionId, {
+            beforeLink: async (temporaryPath) => {
+              const parsed = JSON.parse(await readFile(temporaryPath, "utf8"));
+              if (!paused && parsed.status === "failed") {
+                paused = true;
+                announceReport();
+                await reportRelease;
+              }
+            },
+          }),
+      }),
+    };
+    const started = LiveSession.start(
+      { url: "http://example.test", artifactRoot: root },
+      boundaries,
+      (created) => {
+        session = created;
+      },
+    );
+    try {
+      await waitFor(async () => session);
+      const cancelled = session!.cancel(errors.interrupted("SIGINT"));
+      rejectLaunch(new Error("injected launch interruption"));
+      await reportPaused;
+      expect(
+        await Promise.race([
+          cancelled.then(() => "settled"),
+          delay(100).then(() => "pending"),
+        ]),
+      ).toBe("pending");
+      releaseReport();
+      await expect(started).rejects.toMatchObject({
+        _tag: "InterruptedError",
+      });
+      await cancelled;
+      expect((await failedReport(root)).failure.tag).toBe("InterruptedError");
+    } finally {
+      releaseReport();
+      await started.catch(() => undefined);
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves BrowserLaunchError when failed-report persistence also fails", async () => {
+    const root = await mkdtemp(join(tmpdir(), "bab-primary-failure-"));
+    const boundaries = {
+      ...liveBoundaries,
+      browser: BrowserController.of({
+        launch: async () => {
+          throw errors.browser("injected browser launch failure");
+        },
+      }),
+      codec: { ...liveBoundaries.codec, preflight: async () => "injected" },
+      artifacts: ArtifactStoreFactory.of({
+        create: (artifactRoot, sessionId) =>
+          new ArtifactStore(artifactRoot, sessionId, {
+            beforeLink: async (temporaryPath) => {
+              const parsed = JSON.parse(await readFile(temporaryPath, "utf8"));
+              if (parsed.status === "failed")
+                throw new Error("injected failed-report store failure");
+            },
+          }),
+      }),
+    };
+    try {
+      let failure: unknown;
+      try {
+        await LiveSession.start(
+          { url: "http://example.test", artifactRoot: root },
+          boundaries,
+        );
+      } catch (cause) {
+        failure = cause;
+      }
+      expect(failure).toMatchObject({
+        _tag: "BrowserLaunchError",
+        message: "injected browser launch failure",
+        context: {
+          suppressed: [
+            {
+              operation: "report",
+              tag: "ReportWriteError",
+              message: expect.stringContaining("report persistence failed"),
+            },
+          ],
+        },
+      });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ["SIGINT", 130],
+    ["SIGTERM", 143],
+  ] as const)(
+    "%s preserves its exit code when failed-report persistence fails",
+    async (signal, expectedExit) => {
+      const root = await mkdtemp(join(tmpdir(), "bab-signal-report-failure-"));
+      const scenario = join(root, "slow.json");
+      await writeFile(
+        scenario,
+        JSON.stringify({
+          fixture: { port: 0 },
+          timeoutMs: 20000,
+          turns: [
+            { answerText: "one", frequencies: [440, 554, 659] },
+            { answerText: "two", frequencies: [784, 880, 988] },
+          ],
+        }),
+      );
+      const child = spawn(
+        process.execPath,
+        [
+          "--import",
+          "tsx",
+          resolve("src/cli.ts"),
+          "run",
+          "--mode",
+          "controlled",
+          "--url",
+          "http://127.0.0.1:0",
+          "--scenario",
+          scenario,
+          "--artifacts",
+          root,
+        ],
+        { stdio: ["ignore", "pipe", "pipe"] },
+      );
+      let stderr = "";
+      child.stderr.on("data", (chunk) => (stderr += chunk.toString()));
+      let sessionDirectory: string | undefined;
+      try {
+        sessionDirectory = await waitFor(async () => {
+          const sessionName = (await readdir(root)).find((entry) =>
+            entry.startsWith("session-"),
+          );
+          if (!sessionName) return undefined;
+          const directory = join(root, sessionName);
+          return (await readdir(directory)).length > 0 ? directory : undefined;
+        });
+        await chmod(sessionDirectory, 0o500);
+        child.kill(signal);
+        const code = await new Promise<number | null>((resolveExit) =>
+          child.once("exit", resolveExit),
+        );
+        expect(code).toBe(expectedExit);
+        expect(stderr).toContain('"tag":"InterruptedError"');
+        expect(stderr).toContain('"operation":"report"');
+        expect(stderr).toMatch(/ArtifactStoreError|ReportWriteError/);
+      } finally {
+        if (sessionDirectory)
+          await chmod(sessionDirectory, 0o700).catch(() => undefined);
+        if (child.exitCode === null) child.kill("SIGKILL");
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+    20_000,
+  );
 
   it("SIGINT cleans an active batch run with exit 130 and a failed report", async () => {
     const root = await mkdtemp(join(tmpdir(), "bab-signal-"));
@@ -500,6 +695,8 @@ describe("review regression probes", () => {
         "tsx",
         resolve("src/cli.ts"),
         "run",
+        "--mode",
+        "controlled",
         "--url",
         "http://127.0.0.1:0",
         "--scenario",
@@ -569,6 +766,8 @@ describe("review regression probes", () => {
         join(root, "node_modules/.bin/browser-audio-bridge"),
         [
           "run",
+          "--mode",
+          "controlled",
           "--url",
           "http://127.0.0.1:4173",
           "--scenario",

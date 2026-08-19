@@ -1,12 +1,14 @@
 # Artifacts, reports, security, and retention
 
-Each run creates `<artifact-root>/<session-id>` with mode `0700`. Files are written as same-directory exclusive temporary files, synced, hashed with SHA-256, atomically renamed to content-addressed names, and set to `0600`. Existing content is never overwritten. Temporary codec files use OS temporary directories and are removed in `finally` blocks.
+Each black-box run creates `<artifact-root>/<session-id>` with mode `0700`. Files are written through same-directory exclusive temporary files, synced, content-addressed with SHA-256, linked atomically, and set to `0600`. Existing content is never overwritten. The continuous speaker spool is private raw PCM and is removed after the owned recorder exits.
 
-The report is stable JSON containing identifiers, event sequence and monotonic timestamps, artifact paths/URIs/hashes, objective oracle measurements, console errors, and failed request URLs. It does not embed audio bytes. Question source capture and playback lifecycle are separate events. Reports preserve answer metadata, normalized uploads, screenshots, and a redacted structured trace. Raw Playwright trace archives are deliberately not persisted because they can contain headers, bodies, and storage state.
+Reports contain harness-generated operation IDs, strictly ordered monotonic events, artifact references and hashes, redacted browser diagnostics, accessible observations, rendered-output offsets, and complete microphone subprocess exit evidence. They do not embed audio, request bodies, credentials, or unsupported claims about questions, answers, uploads, or correctness. The target's POST bodies remain outside the harness; the fixture's in-memory upload map exists only as an E2E oracle and is never browser-readable.
 
-At the diagnostic boundary the harness drops cookie, set-cookie, authorization, proxy-authorization, storage state, and bodies by default. URL user information is removed. Query keys matching token, key, password, code, or session are replaced with `[REDACTED]`; callers may add patterns. Do not place credentials in answer text, page-visible content, or artifact paths.
+A successful report is an immutable evidence manifest. The exact JSON snapshot returned by `finish_session` is persisted as the `session-report` artifact; parsing the file yields the same value the caller received. The manifest intentionally excludes its own report artifact because embedding its own checksum would be self-referential. The artifact store records and checksums the report file after sealing that snapshot.
 
-Scoped browser, context, page, trace, FFmpeg conversion, and bundled fixture-server resources close on completion and expected failure. `SIGINT` and `SIGTERM` close session scopes before exiting. Immutable report artifacts remain until explicitly removed.
+At the trust boundary, URL credentials are removed and sensitive query values are replaced with `[REDACTED]`. Console/page/network messages redact common token, API key, password, and session assignments. Filled values are never placed in events, and navigate URLs are redacted before persistence. Avoid placing secrets in visible page text or user-chosen local filenames.
+
+Each session owns two random-name Pulse null sinks, their exact numeric module IDs, Chromium, one `parec` output recorder, and at most one `paplay` microphone child. Only Chromium receives the route environment. Shutdown terminates and drains microphone playback, closes Chromium, terminates and drains capture, removes the spool, unloads only owned module IDs in reverse order, and verifies unchanged Pulse defaults. The same sequence runs on failure, timeout, disconnect, `SIGINT`, and `SIGTERM`; cleanup errors are recorded as structured suppressed causes without replacing the initiating failure.
 
 Cleanup is deliberately narrow:
 
@@ -17,14 +19,14 @@ browser-audio-bridge clean \
   --older-than 7d
 ```
 
-The command refuses `/`, the user's home, the repository root, the configured artifact root itself, and any path outside that root. Back up artifacts before cleanup if they are needed for audit.
+The command refuses `/`, the user's home, repository root, artifact root itself, and paths outside that root.
 
 Troubleshooting:
 
-- `DependencyUnavailableError`: run `pnpm exec playwright install chromium` and verify `ffmpeg -version`.
-- Question timeout: confirm the page declares before setting `audio.src`, the response is `audio/*`, and `ended` is reported.
-- Empty microphone: queue canonical mono PCM16 48 kHz WAV before clicking record and request audio without video.
-- Audio mismatch: inspect observed frequencies, margins, active duration, normalized upload, and trace in the report.
-- Autoplay: the owned browser enables headless autoplay for the controlled fixture; other browser policies may still require an application gesture.
+- `DependencyUnavailableError`: run `doctor --json --loopback`; install Playwright Chromium, FFmpeg, and Pulse client utilities, then start PulseAudio or `pipewire-pulse`.
+- `NoOutputAudioError`: verify Chromium actually rendered audible output and adjust the activity threshold or bounded wait.
+- `LocatorNotFoundError`/`LocatorAmbiguousError`: use a unique accessible role/name, label, text, placeholder, or explicit CSS locator.
+- `MicrophonePlaybackError`: inspect the preserved `paplay` arguments, timestamps, stderr, signal, and exit code.
+- Autoplay: the owned browser enables headless autoplay; some targets may still require an ordinary user gesture through `act_on_page`.
 
-Deferred from version 1: cloud provider credentials/SDKs, OpenAI-compatible speech adapters, realtime streaming, arbitrary-site speaker capture, and PulseAudio/PipeWire virtual devices.
+The cooperative synthetic-stream implementation is legacy compatibility only and is documented separately in `controlled-site-v1.md`.

@@ -8,6 +8,7 @@ import { errors } from "./domain.js";
 export async function startFixture(
   port: number,
   onStateDirectory?: (path: string) => void,
+  mode: "blackbox" | "controlled" = "controlled",
 ): Promise<{
   url: string;
   stateDirectory: string;
@@ -26,6 +27,7 @@ export async function startFixture(
         ...process.env,
         FIXTURE_PORT: String(port),
         FIXTURE_STATE_DIR: stateDirectory,
+        FIXTURE_MODE: mode,
       },
       stdio: ["ignore", "pipe", "pipe"],
     });

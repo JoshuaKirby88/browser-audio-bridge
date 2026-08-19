@@ -11,6 +11,8 @@ export const QuestionId = brandString("QuestionId");
 export type QuestionId = typeof QuestionId.Type;
 export const ArtifactId = brandString("ArtifactId");
 export type ArtifactId = typeof ArtifactId.Type;
+export const OperationId = brandString("OperationId");
+export type OperationId = typeof OperationId.Type;
 export const Sha256 = Schema.String.pipe(
   Schema.pattern(/^[a-f0-9]{64}$/),
   Schema.brand("Sha256"),
@@ -22,7 +24,13 @@ export const AbsolutePath = Schema.String.pipe(
 );
 export type AbsolutePath = typeof AbsolutePath.Type;
 export const HttpUrl = Schema.String.pipe(
-  Schema.filter((s) => /^https?:\/\//.test(s)),
+  Schema.filter((s) => {
+    try {
+      return /^https?:$/.test(new URL(s).protocol);
+    } catch {
+      return false;
+    }
+  }),
   Schema.brand("HttpUrl"),
 );
 export type HttpUrl = typeof HttpUrl.Type;
@@ -454,6 +462,50 @@ export class InterruptedError extends Schema.TaggedError<InterruptedError>()(
   "InterruptedError",
   errorFields,
 ) {}
+export class PulseRouteError extends Schema.TaggedError<PulseRouteError>()(
+  "PulseRouteError",
+  errorFields,
+) {}
+export class PageActionError extends Schema.TaggedError<PageActionError>()(
+  "PageActionError",
+  errorFields,
+) {}
+export class LocatorNotFoundError extends Schema.TaggedError<LocatorNotFoundError>()(
+  "LocatorNotFoundError",
+  errorFields,
+) {}
+export class LocatorAmbiguousError extends Schema.TaggedError<LocatorAmbiguousError>()(
+  "LocatorAmbiguousError",
+  errorFields,
+) {}
+export class PageConditionError extends Schema.TaggedError<PageConditionError>()(
+  "PageConditionError",
+  errorFields,
+) {}
+export class OutputCaptureError extends Schema.TaggedError<OutputCaptureError>()(
+  "OutputCaptureError",
+  errorFields,
+) {}
+export class NoOutputAudioError extends Schema.TaggedError<NoOutputAudioError>()(
+  "NoOutputAudioError",
+  errorFields,
+) {}
+export class AudioClipLimitError extends Schema.TaggedError<AudioClipLimitError>()(
+  "AudioClipLimitError",
+  errorFields,
+) {}
+export class MicrophoneBusyError extends Schema.TaggedError<MicrophoneBusyError>()(
+  "MicrophoneBusyError",
+  errorFields,
+) {}
+export class MicrophonePlaybackError extends Schema.TaggedError<MicrophonePlaybackError>()(
+  "MicrophonePlaybackError",
+  errorFields,
+) {}
+export class SessionModeError extends Schema.TaggedError<SessionModeError>()(
+  "SessionModeError",
+  errorFields,
+) {}
 export type HarnessError =
   | InvalidInputError
   | DependencyUnavailableError
@@ -478,7 +530,18 @@ export type HarnessError =
   | UnknownFixtureAudioError
   | OperationTimeoutError
   | SessionClosedError
-  | InterruptedError;
+  | InterruptedError
+  | PulseRouteError
+  | PageActionError
+  | LocatorNotFoundError
+  | LocatorAmbiguousError
+  | PageConditionError
+  | OutputCaptureError
+  | NoOutputAudioError
+  | AudioClipLimitError
+  | MicrophoneBusyError
+  | MicrophonePlaybackError
+  | SessionModeError;
 export const isHarnessError = (value: unknown): value is HarnessError =>
   value instanceof Error &&
   typeof (value as { exitCode?: unknown }).exitCode === "number" &&
@@ -489,11 +552,11 @@ export const errors = {
   dependency: (m: string, c = {}) =>
     new DependencyUnavailableError({ message: m, exitCode: 3, context: c }),
   browser: (m: string, c = {}) =>
-    new BrowserLaunchError({ message: m, exitCode: 4, context: c }),
+    new BrowserLaunchError({ message: m, exitCode: 5, context: c }),
   navigation: (m: string, c = {}) =>
-    new NavigationError({ message: m, exitCode: 4, context: c }),
+    new NavigationError({ message: m, exitCode: 5, context: c }),
   observation: (m: string, c = {}) =>
-    new PageObservationError({ message: m, exitCode: 4, context: c }),
+    new PageObservationError({ message: m, exitCode: 5, context: c }),
   protocol: (m: string, c = {}) =>
     new ProtocolViolationError({ message: m, exitCode: 5, context: c }),
   version: (m: string, c = {}) =>
@@ -505,11 +568,11 @@ export const errors = {
   playback: (m: string, c = {}) =>
     new QuestionPlaybackError({ message: m, exitCode: 6, context: c }),
   audio: (m: string, c = {}) =>
-    new AudioValidationError({ message: m, exitCode: 7, context: c }),
+    new AudioValidationError({ message: m, exitCode: 8, context: c }),
   conversion: (m: string, c = {}) =>
-    new AudioConversionError({ message: m, exitCode: 7, context: c }),
+    new AudioConversionError({ message: m, exitCode: 8, context: c }),
   injection: (m: string, c = {}) =>
-    new AudioInjectionError({ message: m, exitCode: 7, context: c }),
+    new AudioInjectionError({ message: m, exitCode: 9, context: c }),
   noAudio: (m: string, c = {}) =>
     new NoQueuedAudioError({ message: m, exitCode: 7, context: c }),
   submission: (m: string, c = {}) =>
@@ -517,29 +580,51 @@ export const errors = {
   mismatch: (m: string, c = {}) =>
     new AudioMismatchError({ message: m, exitCode: 8, context: c }),
   artifact: (m: string, c = {}) =>
-    new ArtifactStoreError({ message: m, exitCode: 9, context: c }),
+    new ArtifactStoreError({ message: m, exitCode: 10, context: c }),
   report: (m: string, c = {}) =>
-    new ReportWriteError({ message: m, exitCode: 9, context: c }),
+    new ReportWriteError({ message: m, exitCode: 10, context: c }),
   provider: (m: string, c = {}) =>
-    new SynthesisError({ message: m, exitCode: 10, context: c }),
+    new SynthesisError({ message: m, exitCode: 11, context: c }),
   transcription: (m: string, c = {}) =>
-    new TranscriptionError({ message: m, exitCode: 10, context: c }),
+    new TranscriptionError({ message: m, exitCode: 11, context: c }),
   unknownFixture: (m: string, c = {}) =>
-    new UnknownFixtureAudioError({ message: m, exitCode: 10, context: c }),
+    new UnknownFixtureAudioError({ message: m, exitCode: 11, context: c }),
   timeout: (op: string, durationMs: number) =>
     new OperationTimeoutError({
       message: `${op} exceeded ${durationMs}ms`,
-      exitCode: 11,
+      exitCode: 12,
       context: { operation: op, durationMs },
     }),
   closed: (m = "session is closed") =>
-    new SessionClosedError({ message: m, exitCode: 12, context: {} }),
+    new SessionClosedError({ message: m, exitCode: 13, context: {} }),
   interrupted: (signal: "SIGINT" | "SIGTERM") =>
     new InterruptedError({
       message: `interrupted by ${signal}`,
       exitCode: signal === "SIGINT" ? 130 : 143,
       context: { signal },
     }),
+  pulse: (m: string, c = {}) =>
+    new PulseRouteError({ message: m, exitCode: 4, context: c }),
+  action: (m: string, c = {}) =>
+    new PageActionError({ message: m, exitCode: 6, context: c }),
+  locatorMissing: (m: string, c = {}) =>
+    new LocatorNotFoundError({ message: m, exitCode: 6, context: c }),
+  locatorAmbiguous: (m: string, c = {}) =>
+    new LocatorAmbiguousError({ message: m, exitCode: 6, context: c }),
+  condition: (m: string, c = {}) =>
+    new PageConditionError({ message: m, exitCode: 6, context: c }),
+  output: (m: string, c = {}) =>
+    new OutputCaptureError({ message: m, exitCode: 7, context: c }),
+  noOutput: (m: string, c = {}) =>
+    new NoOutputAudioError({ message: m, exitCode: 7, context: c }),
+  clipLimit: (m: string, c = {}) =>
+    new AudioClipLimitError({ message: m, exitCode: 7, context: c }),
+  microphoneBusy: (m: string, c = {}) =>
+    new MicrophoneBusyError({ message: m, exitCode: 9, context: c }),
+  microphonePlayback: (m: string, c = {}) =>
+    new MicrophonePlaybackError({ message: m, exitCode: 9, context: c }),
+  mode: (m: string, c = {}) =>
+    new SessionModeError({ message: m, exitCode: 13, context: c }),
 };
 
 export const asId = {
@@ -547,6 +632,7 @@ export const asId = {
   turn: (s: string) => s as TurnId,
   question: (s: string) => s as QuestionId,
   artifact: (s: string) => s as ArtifactId,
+  operation: (s: string) => s as OperationId,
   sha: (s: string) => s as Sha256,
   path: (s: string) => s as AbsolutePath,
 };

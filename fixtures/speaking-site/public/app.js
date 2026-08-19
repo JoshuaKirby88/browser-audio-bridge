@@ -1,101 +1,73 @@
-const driver = window.__SPEAKING_TEST_DRIVER__;
-if (!driver || driver.protocolVersion !== 1)
-  throw new Error("Speaking Test Driver v1 is required");
-const audio = document.querySelector("#question"),
-  status = document.querySelector("#status"),
-  button = document.querySelector("#record"),
-  results = document.querySelector("#results");
-let turn = 1,
-  current;
-async function question() {
-  if (turn > 2) {
-    status.textContent = "Complete";
+const audio = document.querySelector("audio");
+const status = document.querySelector("[aria-live]");
+const [button, replay] = document.querySelectorAll("button");
+const results = document.querySelector("ol");
+let questionNumber = 1;
+let recorder;
+let stream;
+let chunks = [];
+
+async function presentQuestion() {
+  if (questionNumber > 2) {
+    status.textContent = "Test complete";
+    button.hidden = true;
+    replay.hidden = true;
     return;
   }
-  const turnId = `turn-${turn}`,
-    questionId = `question-${turn}`,
-    sourceUrl = `/public/question-${turn}.wav`,
-    declaredSourceUrl = new window.URLSearchParams(window.location.search).has(
-      "mismatchedSource",
-    )
-      ? "/public/decoy.wav"
-      : sourceUrl;
-  current = { turnId, questionId, sourceUrl };
-  await driver.declareQuestion({
-    protocolVersion: 1,
-    turnId,
-    questionId,
-    sourceUrl: declaredSourceUrl,
-  });
-  audio.src = sourceUrl;
-  audio.onplay = () =>
-    driver.recordQuestionPlayback({
-      protocolVersion: 1,
-      turnId,
-      questionId,
-      phase: "started",
-    });
-  audio.onended = () =>
-    driver.recordQuestionPlayback({
-      protocolVersion: 1,
-      turnId,
-      questionId,
-      phase: "ended",
-    });
-  audio.onerror = () =>
-    driver.recordQuestionPlayback({
-      protocolVersion: 1,
-      turnId,
-      questionId,
-      phase: "error",
-    });
-  status.textContent = `Playing question ${turn}`;
-  await audio.play();
-  status.textContent = `Question ${turn} ready`;
+  await playQuestion();
 }
-button.addEventListener("click", async () => {
-  button.disabled = true;
-  status.textContent = "Recording";
-  const stream = await navigator.mediaDevices.getUserMedia({
-    audio: {
-      echoCancellation: false,
-      noiseSuppression: false,
-      autoGainControl: false,
-    },
-    video: false,
-  });
-  const recorder = new MediaRecorder(stream);
-  const chunks = [];
-  recorder.ondataavailable = (e) => {
-    if (e.data.size) chunks.push(e.data);
-  };
-  const stopped = new Promise((resolve) => (recorder.onstop = resolve));
-  recorder.start();
-  const track = stream.getAudioTracks()[0];
+
+async function playQuestion() {
+  status.textContent = `Playing prompt ${questionNumber}`;
+  audio.src = `/public/question-${questionNumber}.wav`;
+  await audio.play();
   await new Promise((resolve) =>
-    track.addEventListener("ended", resolve, { once: true }),
+    audio.addEventListener("ended", resolve, { once: true }),
+  );
+  status.textContent = `Prompt ${questionNumber} ready`;
+}
+
+replay.addEventListener("click", playQuestion);
+
+button.addEventListener("click", async () => {
+  if (!recorder || recorder.state === "inactive") {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: true,
+      video: false,
+    });
+    recorder = new MediaRecorder(stream);
+    chunks = [];
+    recorder.addEventListener("dataavailable", (event) => {
+      if (event.data.size) chunks.push(event.data);
+    });
+    recorder.start();
+    button.textContent = "Stop recording";
+    status.textContent = "Recording answer";
+    return;
+  }
+  const stopped = new Promise((resolve) =>
+    recorder.addEventListener("stop", resolve, { once: true }),
   );
   recorder.stop();
   await stopped;
+  stream.getTracks().forEach((track) => track.stop());
+  status.textContent = "Uploading answer";
+  button.disabled = true;
   const blob = new Blob(chunks, { type: recorder.mimeType });
-  const response = await fetch(`/upload/${current.turnId}`, {
+  const response = await fetch(`/upload/answer-${questionNumber}`, {
     method: "POST",
     headers: { "content-type": blob.type },
     body: blob,
   });
   const uploaded = await response.json();
-  const li = document.createElement("li");
-  li.textContent = `${current.turnId}: uploaded ${uploaded.bytes} bytes`;
-  results.append(li);
-  await driver.recordSubmission({
-    protocolVersion: 1,
-    turnId: current.turnId,
-    questionId: current.questionId,
-    status: "accepted",
-    uploadUrl: uploaded.url,
-  });
-  turn++;
+  const item = document.createElement("li");
+  item.textContent = `Answer ${questionNumber} saved (${uploaded.bytes} bytes)`;
+  results.append(item);
+  status.textContent = `Answer ${questionNumber} saved`;
+  questionNumber += 1;
+  button.textContent = "Start recording";
   button.disabled = false;
-  await question();
+  await presentQuestion();
 });
-await question();
+
+await presentQuestion();

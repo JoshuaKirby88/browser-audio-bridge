@@ -54,6 +54,31 @@ export function pcmWav(samples: Int16Array): Buffer {
   return out;
 }
 
+export function encodePcm16Wav(
+  pcm: Buffer,
+  sampleRate = SAMPLE_RATE,
+  channels = 1,
+): Buffer {
+  if (pcm.length % 2 || sampleRate !== SAMPLE_RATE || channels !== 1)
+    throw errors.audio("PCM must be aligned mono 48 kHz signed 16-bit data");
+  const out = Buffer.alloc(44 + pcm.length);
+  out.write("RIFF", 0);
+  out.writeUInt32LE(out.length - 8, 4);
+  out.write("WAVE", 8);
+  out.write("fmt ", 12);
+  out.writeUInt32LE(16, 16);
+  out.writeUInt16LE(1, 20);
+  out.writeUInt16LE(channels, 22);
+  out.writeUInt32LE(sampleRate, 24);
+  out.writeUInt32LE(sampleRate * channels * 2, 28);
+  out.writeUInt16LE(channels * 2, 32);
+  out.writeUInt16LE(16, 34);
+  out.write("data", 36);
+  out.writeUInt32LE(pcm.length, 40);
+  pcm.copy(out, 44);
+  return out;
+}
+
 export function parseCanonicalWav(bytes: Buffer): Int16Array {
   if (
     bytes.length < 44 ||

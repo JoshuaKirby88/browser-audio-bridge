@@ -66,6 +66,12 @@ export class ArtifactStore {
         if ((cause as NodeJS.ErrnoException).code !== "EEXIST") throw cause;
       }
       await chmod(path, 0o600);
+      const directory = await open(this.sessionDir, "r");
+      try {
+        await directory.sync();
+      } finally {
+        await directory.close();
+      }
     } catch (cause) {
       throw errors.artifact(`artifact write failed: ${String(cause)}`);
     } finally {

@@ -1,5 +1,7 @@
 # Controlled-site protocol v1
 
+> Compatibility adapter only. The default black-box runtime does not import, install, or use this protocol. Select it explicitly with `--mode controlled` or the `browser-audio-bridge/controlled-site` export.
+
 The harness installs `window.__SPEAKING_TEST_DRIVER__` with `browserContext.addInitScript()` before application JavaScript. The property is frozen and non-writable:
 
 ```ts

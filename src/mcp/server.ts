@@ -1,114 +1,156 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { McpToolSchemas, SessionDispatcher } from "../protocol.js";
-export function createMcpServer(dispatcher = new SessionDispatcher()) {
+import { z } from "zod";
+import {
+  type BlackboxToolName,
+  BlackboxSessionDispatcher,
+} from "../blackbox/protocol.js";
+
+type Dispatcher = {
+  dispatch(command: {
+    method: string;
+    params?: Record<string, unknown>;
+  }): Promise<unknown>;
+  close(reason?: import("../domain.js").HarnessError): Promise<void>;
+};
+
+export function createMcpServer(
+  dispatcher: Dispatcher = new BlackboxSessionDispatcher(),
+) {
   const server = new McpServer({
     name: "browser-audio-bridge",
     version: "0.1.0",
   });
-  function register(
-    name: string,
-    description: string,
-    schema: any,
-    outputSchema: any,
-  ) {
+  const entries: [BlackboxToolName, string][] = [
+    ["start_session", "Start an isolated black-box Chromium audio session"],
+    ["observe_page", "Observe accessible page state"],
+    ["act_on_page", "Perform a generic page action"],
+    ["wait_for_page", "Wait for a generic page condition"],
+    ["capture_site_audio", "Capture the next rendered speaker clip"],
+    [
+      "inject_microphone_audio",
+      "Play a WAV in real time into native microphone input",
+    ],
+    [
+      "speak_into_microphone",
+      "Synthesize and play speech using configured provider",
+    ],
+    [
+      "transcribe_audio",
+      "Transcribe a captured artifact using configured provider",
+    ],
+    ["finish_session", "Finish session and return evidence report"],
+  ];
+  for (const [name, description] of entries) {
     server.registerTool(
       name,
       {
         description,
-        inputSchema: schema,
-        outputSchema,
+        // The MCP SDK currently requires Zod shapes. These deliberately only
+        // preserve the transport object; Effect Schema owns domain decoding.
+        inputSchema: mcpAdapterSchemas[name],
+        outputSchema: z.object({}).passthrough(),
       },
-      async (params: any) => {
-        try {
-          const data = await dispatcher.dispatch({ method: name, params });
-          return {
-            content: [{ type: "text" as const, text: JSON.stringify(data) }],
-            structuredContent: data as Record<string, unknown>,
-          };
-        } catch (error) {
-          return {
-            isError: true,
-            content: [
-              {
-                type: "text" as const,
-                text: JSON.stringify({
-                  error: error instanceof Error ? error.name : "Error",
-                  message:
-                    error instanceof Error ? error.message : String(error),
-                }),
-              },
-            ],
-          };
-        }
-      },
+      async (params: Record<string, unknown>) =>
+        toolResult(dispatcher, name, params),
     );
   }
-  register(
-    "start_session",
-    "Start an owned Chromium speaking session",
-    McpToolSchemas.start_session.input.shape,
-    McpToolSchemas.start_session.output,
-  );
-  register(
-    "observe_page",
-    "Observe page state",
-    McpToolSchemas.observe_page.input.shape,
-    McpToolSchemas.observe_page.output,
-  );
-  register(
-    "wait_for_question",
-    "Wait for captured and completed question playback",
-    McpToolSchemas.wait_for_question.input.shape,
-    McpToolSchemas.wait_for_question.output,
-  );
-  register(
-    "queue_microphone_audio",
-    "Inject a WAV artifact path into the current turn",
-    McpToolSchemas.queue_microphone_audio.input.shape,
-    McpToolSchemas.queue_microphone_audio.output,
-  );
-  register(
-    "speak_into_microphone",
-    "Synthesize text with a configured provider",
-    McpToolSchemas.speak_into_microphone.input.shape,
-    McpToolSchemas.speak_into_microphone.output,
-  );
-  register(
-    "transcribe_audio",
-    "Transcribe an artifact with a configured provider",
-    McpToolSchemas.transcribe_audio.input.shape,
-    McpToolSchemas.transcribe_audio.output,
-  );
-  register(
-    "wait_for_submission_result",
-    "Wait for site upload and result",
-    McpToolSchemas.wait_for_submission_result.input.shape,
-    McpToolSchemas.wait_for_submission_result.output,
-  );
-  register(
-    "finish_session",
-    "Finish and report a session",
-    McpToolSchemas.finish_session.input.shape,
-    McpToolSchemas.finish_session.output,
-  );
   return server;
 }
-export async function runMcpServer(
-  onDispatcher?: (dispatcher: SessionDispatcher) => void,
-  offlineProviders = false,
+
+const unknown = () => z.unknown();
+const transportObject = (shape: Record<string, z.ZodTypeAny>) =>
+  z.object(shape).passthrough();
+const mcpAdapterSchemas: Record<BlackboxToolName, z.ZodTypeAny> = {
+  start_session: transportObject({
+    url: unknown(),
+    artifactRoot: unknown(),
+    timeoutMs: unknown().optional(),
+    additionalMicrophoneOrigins: unknown().optional(),
+  }),
+  observe_page: transportObject({ sessionId: unknown() }),
+  act_on_page: transportObject({ sessionId: unknown(), action: unknown() }),
+  wait_for_page: transportObject({
+    sessionId: unknown(),
+    condition: unknown(),
+    timeoutMs: unknown().optional(),
+  }),
+  capture_site_audio: transportObject({
+    sessionId: unknown(),
+    options: unknown().optional(),
+  }),
+  inject_microphone_audio: transportObject({
+    sessionId: unknown(),
+    input: unknown(),
+  }),
+  speak_into_microphone: transportObject({
+    sessionId: unknown(),
+    text: unknown(),
+  }),
+  transcribe_audio: transportObject({
+    sessionId: unknown(),
+    artifactId: unknown(),
+  }),
+  finish_session: transportObject({ sessionId: unknown() }),
+};
+
+async function toolResult(
+  dispatcher: Dispatcher,
+  method: string,
+  params: Record<string, unknown>,
 ) {
+  try {
+    const data = await dispatcher.dispatch({ method, params });
+    return {
+      content: [{ type: "text" as const, text: JSON.stringify(data) }],
+      structuredContent: data as Record<string, unknown>,
+    };
+  } catch (error) {
+    return {
+      isError: true,
+      content: [
+        {
+          type: "text" as const,
+          text: JSON.stringify({
+            error:
+              (error as { _tag?: string })?._tag ??
+              (error instanceof Error ? error.name : "Error"),
+            message: error instanceof Error ? error.message : String(error),
+            context: (error as { context?: unknown })?.context ?? {},
+          }),
+        },
+      ],
+    };
+  }
+}
+
+export async function createControlledMcpServer(dispatcher?: Dispatcher) {
+  return (await import("../controlled-site/mcp.js")).createControlledMcpServer(
+    dispatcher,
+  );
+}
+
+export async function runMcpServer(
+  onDispatcher?: (dispatcher: Dispatcher) => void,
+  offlineProviders = false,
+  mode: "blackbox" | "controlled" = "blackbox",
+) {
+  if (mode === "controlled") {
+    return (await import("../controlled-site/mcp.js")).runControlledMcpServer(
+      onDispatcher,
+      offlineProviders,
+    );
+  }
   const transport = new StdioServerTransport();
-  const dispatcher = new SessionDispatcher(offlineProviders);
-  let resolveShutdown!: () => void;
-  let rejectShutdown!: (cause: unknown) => void;
+  const dispatcher = new BlackboxSessionDispatcher(offlineProviders);
+  let done!: () => void, fail!: (e: unknown) => void;
   const shutdown = new Promise<void>((resolve, reject) => {
-    resolveShutdown = resolve;
-    rejectShutdown = reject;
+    done = resolve;
+    fail = reject;
   });
   onDispatcher?.(dispatcher);
   transport.onclose = () => {
-    dispatcher.close().then(resolveShutdown, rejectShutdown);
+    dispatcher.close().then(done, fail);
   };
   await createMcpServer(dispatcher).connect(transport);
   await shutdown;

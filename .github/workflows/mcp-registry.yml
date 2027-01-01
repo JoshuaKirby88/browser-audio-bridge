@@ -21,6 +21,6 @@ jobs:
           tar -xzf "$RUNNER_TEMP/mcp-publisher.tar.gz" -C "$RUNNER_TEMP" mcp-publisher
       - name: Publish the npm package listing
         run: |
-          "$RUNNER_TEMP/mcp-publisher" wait-for-npm --timeout 3m server.json
+          "$RUNNER_TEMP/mcp-publisher" wait-for-npm --timeout 5m server.json
           "$RUNNER_TEMP/mcp-publisher" login github-oidc
           "$RUNNER_TEMP/mcp-publisher" publish --skip-existing server.json

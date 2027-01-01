@@ -13,9 +13,9 @@ Use Node.js 22 or later, FFmpeg, and a running PulseAudio or PipeWire-Pulse user
 With an npm release, install its matching Chromium and test your setup:
 
 ```bash
-npx -y browser-audio-bridge@0.2.1 install-browser
-npx -y browser-audio-bridge@0.2.1 doctor --loopback
-npx -y browser-audio-bridge@0.2.1 demo
+npx -y browser-audio-bridge@0.2.2 install-browser
+npx -y browser-audio-bridge@0.2.2 doctor --loopback
+npx -y browser-audio-bridge@0.2.2 demo
 ```
 
 If Chromium reports missing system libraries, run `install-browser --with-deps` on a supported Linux distribution. The demo runs a local two-turn browser test without credentials. It plays test tones into the microphone and saves the evidence. See [installation and troubleshooting](docs/install.md) for source installation and help with audio or Chromium.
@@ -27,7 +27,7 @@ For Codex, add this to `~/.codex/config.toml`:
 ```toml
 [mcp_servers.browser_audio]
 command = "npx"
-args = ["-y", "browser-audio-bridge@0.2.1", "mcp"]
+args = ["-y", "browser-audio-bridge@0.2.2", "mcp"]
 startup_timeout_sec = 30
 tool_timeout_sec = 120
 ```

@@ -146,7 +146,7 @@ describe("npm-installed MCP in a text-only coding client", () => {
       const bin = join(root, "node_modules", ".bin", "browser-audio-bridge");
       expect(
         (await execute(bin, ["--version"], { cwd: root })).stdout.trim(),
-      ).toBe("0.2.1");
+      ).toBe("0.2.2");
       expect(
         (await execute(bin, ["install-browser", "--dry-run"], { cwd: root }))
           .stdout,

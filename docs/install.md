@@ -25,7 +25,7 @@ Most stdio clients accept configuration similar to this:
   "mcpServers": {
     "browser-audio": {
       "command": "npx",
-      "args": ["-y", "browser-audio-bridge@0.2.1", "mcp"]
+      "args": ["-y", "browser-audio-bridge@0.2.2", "mcp"]
     }
   }
 }

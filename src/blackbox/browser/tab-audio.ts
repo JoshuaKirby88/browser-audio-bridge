@@ -34,8 +34,6 @@ chrome.action.onClicked.addListener(async (tab) => {
     if (!Number.isInteger(tab.id)) throw new Error("The action did not target a tab");
     // Keep the target quiet even if its capture track stops before the browser closes.
     startup.step = "muting the tab";
-    const mutedTab = await chrome.tabs.update(tab.id, { muted: true });
-    if (!mutedTab.mutedInfo?.muted) throw new Error("Chrome did not mute the session tab");
     startup.step = "opening the offscreen document";
     await chrome.offscreen.createDocument({
       url: "offscreen.html",
@@ -78,7 +76,9 @@ async function start(id) {
   const [track] = stream.getAudioTracks();
   if (!track || track.readyState !== "live") throw new Error("The tab stream has no live audio track");
   track.addEventListener("ended", () => fail("The captured tab audio track ended"));
-  context = new AudioContext({ sampleRate: ${sampleRate}, sinkId: { type: "none" } });
+  // Tab capture suppresses local playback. A playback-sized buffer gives the
+  // capture track room to cross the renderer boundary on busy hosts.
+  context = new AudioContext({ sampleRate: ${sampleRate}, latencyHint: "playback", sinkId: { type: "none" } });
   if (context.sampleRate !== ${sampleRate}) throw new Error("Expected 48 kHz tab audio");
   await context.audioWorklet.addModule("pcm.js");
   // Pull the graph through a silent sink. The processor leaves every output sample at zero.

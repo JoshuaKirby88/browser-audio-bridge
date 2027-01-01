@@ -153,9 +153,9 @@ export function assertSafeCleanup(
   const child = relative(root, resolved);
   if (
     resolved === parse(resolved).root ||
-    resolved === home ||
-    resolved === resolve(repositoryRoot) ||
-    resolved === root ||
+    relative(home, resolved) === "" ||
+    relative(resolve(repositoryRoot), resolved) === "" ||
+    child === "" ||
     isAbsolute(child) ||
     child === ".." ||
     child.startsWith(`..${sep}`)

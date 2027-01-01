@@ -27,7 +27,7 @@ export async function installVirtualMicrophone(
       const media = navigator.mediaDevices;
       Object.defineProperty(media, "getUserMedia", {
         value: async (constraints: MediaStreamConstraints) => {
-          if (!approvedOrigins.includes(location.origin))
+          if (!approvedOrigins.includes(globalThis.origin))
             throw new DOMException(
               "Origin is outside the browser audio session.",
               "NotAllowedError",
@@ -69,7 +69,7 @@ export async function installVirtualMicrophone(
           return new MediaStream([track]);
         },
       });
-      if (!approvedOrigins.includes(location.origin)) return;
+      if (!approvedOrigins.includes(globalThis.origin)) return;
       Object.defineProperty(globalThis, key, {
         value: {
           isRecording,
@@ -132,75 +132,75 @@ export class BrowserMicrophone {
     onStarted: (startedAt: string) => void,
     signal?: AbortSignal,
   ) {
-    const samples = parseCanonicalWav(await readFile(path));
-    const pcm = Buffer.from(
-      samples.buffer,
-      samples.byteOffset,
-      samples.byteLength,
-    ).toString("base64");
-    const candidates = await Promise.all(
-      this.page.frames().map(async (frame) => {
-        const active = await frame
-          .evaluate(
-            (key) =>
-              (
-                globalThis as unknown as Record<
-                  string,
-                  VirtualMicrophoneControl | undefined
-                >
-              )[key]?.isRecording() === true,
-            this.key,
-          )
-          .catch(() => false);
-        return active ? frame : undefined;
-      }),
-    );
-    const active = candidates.filter(
-      (frame): frame is Frame => frame !== undefined,
-    );
-    if (!active.length)
-      throw errors.action(
-        "the site has not opened the browser test microphone",
-      );
-    if (signal?.aborted)
-      throw errors.closed("microphone playback was cancelled");
-    this.active = active;
-    const startedAt = new Date().toISOString();
-    onStarted(startedAt);
-    const operations = active.map((frame) =>
-      frame.evaluate(
-        ({ key, pcm, preroll }) => {
-          return (
-            globalThis as unknown as Record<
-              string,
-              VirtualMicrophoneControl | undefined
-            >
-          )[key]?.play(pcm, preroll);
-        },
-        { key: this.key, pcm, preroll: options.prerollMs },
-      ),
-    );
     let timer: NodeJS.Timeout | undefined;
     let abort: (() => void) | undefined;
+    const interrupted = new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () =>
+          reject(
+            errors.timeout("browser microphone playback", options.timeoutMs),
+          ),
+        options.timeoutMs,
+      );
+      abort = () => reject(errors.closed("microphone playback was cancelled"));
+      if (signal?.aborted) abort();
+      else signal?.addEventListener("abort", abort, { once: true });
+    });
     try {
+      const samples = parseCanonicalWav(
+        await Promise.race([readFile(path), interrupted]),
+      );
+      const pcm = Buffer.from(
+        samples.buffer,
+        samples.byteOffset,
+        samples.byteLength,
+      ).toString("base64");
+      const discovery = Promise.all(
+        this.page.frames().map(async (frame) => {
+          const active = await frame
+            .evaluate(
+              (key) =>
+                (
+                  globalThis as unknown as Record<
+                    string,
+                    VirtualMicrophoneControl | undefined
+                  >
+                )[key]?.isRecording() === true,
+              this.key,
+            )
+            .catch(() => false);
+          return active ? frame : undefined;
+        }),
+      );
+      const candidates = await Promise.race([discovery, interrupted]);
+      const active = candidates.filter(
+        (frame): frame is Frame => frame !== undefined,
+      );
+      if (!active.length)
+        throw errors.action(
+          "the site has not opened the browser test microphone",
+        );
+      if (signal?.aborted)
+        throw errors.closed("microphone playback was cancelled");
+      this.active = active;
+      const startedAt = new Date().toISOString();
+      onStarted(startedAt);
+      const operations = active.map((frame) =>
+        frame.evaluate(
+          ({ key, pcm, preroll }) => {
+            return (
+              globalThis as unknown as Record<
+                string,
+                VirtualMicrophoneControl | undefined
+              >
+            )[key]?.play(pcm, preroll);
+          },
+          { key: this.key, pcm, preroll: options.prerollMs },
+        ),
+      );
       const responses = await Promise.race([
         Promise.all(operations),
-        new Promise<never>((_, reject) => {
-          timer = setTimeout(
-            () =>
-              reject(
-                errors.timeout(
-                  "browser microphone playback",
-                  options.timeoutMs,
-                ),
-              ),
-            options.timeoutMs,
-          );
-          abort = () =>
-            reject(errors.closed("microphone playback was cancelled"));
-          if (signal?.aborted) abort();
-          else signal?.addEventListener("abort", abort, { once: true });
-        }),
+        interrupted,
       ]);
       if (responses.some((response) => response !== true))
         throw errors.action(

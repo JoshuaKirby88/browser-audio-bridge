@@ -133,42 +133,17 @@ function failure(error: unknown) {
 
 async function doctor() {
   if (useBrowserAudio()) {
-    let root: string | undefined;
-    let fixture: Awaited<ReturnType<typeof startFixture>> | undefined;
+    const shutdown = new AbortController();
+    const task = runPortableDoctor(shutdown.signal);
+    const finalize = async (reason: HarnessError) => {
+      shutdown.abort(reason);
+      await task;
+    };
+    activeFinalizers.add(finalize);
     try {
-      if (args.includes("--loopback")) {
-        root = await mkdtemp(resolve(tmpdir(), "bab-browser-doctor-"));
-        fixture = await startFixture(0, undefined, "blackbox");
-        await runBlackboxScenario(
-          fixture.url,
-          await readBlackboxScenario(demoScenario),
-          root,
-        );
-      } else {
-        const audio = await openPortableAudio([]);
-        try {
-          await audio.recorder.close();
-        } finally {
-          await audio.browser.close();
-        }
-      }
-      output({
-        ok: true,
-        checks: {
-          platform: { ok: true, value: process.platform },
-          browserAudio: { ok: true },
-          ...(args.includes("--loopback") ? { loopback: { ok: true } } : {}),
-        },
-      });
-    } catch (cause) {
-      output({
-        ok: false,
-        checks: { browserAudio: { ok: false, error: doctorError(cause) } },
-      });
-      process.exitCode = 3;
+      await task;
     } finally {
-      await fixture?.close();
-      if (root) await rm(root, { recursive: true, force: true });
+      activeFinalizers.delete(finalize);
     }
     return;
   }
@@ -251,6 +226,47 @@ async function doctor() {
   const ok = Object.values(checks).every((check) => check.ok);
   output({ ok, checks });
   if (!ok) process.exitCode = 3;
+}
+async function runPortableDoctor(signal: AbortSignal) {
+  let root: string | undefined;
+  let fixture: Awaited<ReturnType<typeof startFixture>> | undefined;
+  try {
+    if (args.includes("--loopback")) {
+      root = await mkdtemp(resolve(tmpdir(), "bab-browser-doctor-"));
+      signal.throwIfAborted();
+      fixture = await startFixture(0, undefined, "blackbox");
+      signal.throwIfAborted();
+      await runBlackboxScenario(
+        fixture.url,
+        await readBlackboxScenario(demoScenario),
+        root,
+      );
+    } else {
+      const audio = await openPortableAudio([]);
+      try {
+        await audio.recorder.close();
+      } finally {
+        await audio.browser.close();
+      }
+    }
+    output({
+      ok: true,
+      checks: {
+        platform: { ok: true, value: process.platform },
+        browserAudio: { ok: true },
+        ...(args.includes("--loopback") ? { loopback: { ok: true } } : {}),
+      },
+    });
+  } catch (cause) {
+    output({
+      ok: false,
+      checks: { browserAudio: { ok: false, error: doctorError(cause) } },
+    });
+    process.exitCode = 3;
+  } finally {
+    await fixture?.close();
+    if (root) await rm(root, { recursive: true, force: true });
+  }
 }
 function doctorError(error: unknown): unknown {
   return isHarnessError(error)

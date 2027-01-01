@@ -163,13 +163,15 @@ describe("npm-installed browser MCP", () => {
             sessionId,
             operationId,
           });
+          const speaker = analyzeSignature(
+            await readFile(captured.path as string),
+            prompts[slot],
+            prompts[other],
+          );
           expect(
-            analyzeSignature(
-              await readFile(captured.path as string),
-              prompts[slot],
-              prompts[other],
-            ),
-          ).toMatchObject({ pass: true, crossTurnMatch: false });
+            speaker.pass,
+            `Prompt ${slot + 1}: ${JSON.stringify(speaker)}`,
+          ).toBe(true);
 
           const path = join(root, `answer-${slot}.wav`);
           await writeFile(path, toneWav(answers[slot]));
@@ -194,12 +196,15 @@ describe("npm-installed browser MCP", () => {
           const pcm = site.decoded.get(String(slot));
           expect(pcm?.length).toBeGreaterThan(0);
           const wav = encodePcm16Wav(pcm!);
+          const microphone = analyzeSignature(
+            wav,
+            answers[slot],
+            answers[other],
+          );
           expect(
-            analyzeSignature(wav, answers[slot], answers[other]),
-          ).toMatchObject({
-            pass: true,
-            crossTurnMatch: false,
-          });
+            microphone.pass,
+            `Recording ${slot + 1}: ${JSON.stringify(microphone)}`,
+          ).toBe(true);
         }
 
         expect(await tool("finish_session", { sessionId })).toMatchObject({

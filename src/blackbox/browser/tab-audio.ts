@@ -208,6 +208,7 @@ export async function openTabAudio(
   let closing: Promise<void> | undefined;
   let pump: Promise<void> | undefined;
   let lastPacketAt = performance.now();
+  const stopped = new AbortController();
   const browser = context.browser();
   const isConnected = () => browser?.isConnected() ?? !page.isClosed();
   const pcm = new PcmOutputRecorder(() => {
@@ -217,6 +218,7 @@ export async function openTabAudio(
 
   const close = () => {
     closing ??= (async () => {
+      stopped.abort();
       const captureSettled = pcm.close();
       try {
         if (cdp && extensionId && isConnected()) {
@@ -353,17 +355,17 @@ export async function openTabAudio(
     }
 
     pump = (async () => {
-      while (!closing) {
-        await delay(pollMs, undefined, { ref: false });
-        if (closing) break;
+      while (!stopped.signal.aborted) {
+        await delay(pollMs, undefined, { ref: false, signal: stopped.signal });
         await readPcm();
         if (performance.now() - lastPacketAt > transportTimeoutMs)
           throw new Error("the tab audio stream stopped delivering samples");
       }
     })().catch((cause: unknown) => {
-      captureFailure = errors.output("tab audio capture stopped", {
-        cause: String(cause),
-      });
+      if (!stopped.signal.aborted)
+        captureFailure = errors.output("tab audio capture stopped", {
+          cause: String(cause),
+        });
     });
 
     return { capture: (options) => pcm.capture(options), close };

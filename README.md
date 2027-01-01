@@ -56,6 +56,9 @@ node dist/cli.js doctor --loopback
 pnpm test
 pnpm test:e2e
 pnpm test:e2e:controlled-regressions
+pnpm exec vitest run tests/e2e/portable-mcp.test.ts
 ```
 
-The installed-package test drives a two-turn website through the stdio MCP server, checks the captured WAVs, and verifies the recordings that the website uploaded. [CLI and tool reference](docs/cli-and-mcp.md) · [Artifact and audio handling](docs/artifacts-security.md) · [Releases](docs/releasing.md)
+The installed-package tests check tab isolation and repeated recording through one microphone stream. They also replay a prerecorded answer with a pause before “tomorrow.” The voice-notes fixture initially stops too soon and loses the word. With a longer silence timeout, the same WAV plays through the same website and the word is present in the saved recording. The speech fixtures were generated with Flite and are checked in, so this test runs without speech services or credentials.
+
+[CLI and tool reference](docs/cli-and-mcp.md) · [Artifact and audio handling](docs/artifacts-security.md) · [Releases](docs/releasing.md)

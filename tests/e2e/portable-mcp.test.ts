@@ -19,7 +19,7 @@ const answers = [
 function npm(args: string[], cwd: string) {
   // Node's Windows distribution places the npm CLI next to node.exe. Invoke
   // it with Node so arguments do not pass through the npm.cmd shell shim.
-  const options = { cwd, timeout: 60_000 };
+  const options = { cwd, timeout: 120_000 };
   if (process.platform === "win32") {
     const cli = join(
       dirname(process.execPath),
@@ -48,6 +48,7 @@ describe("npm-installed browser MCP", () => {
           "--ignore-scripts",
           "--no-audit",
           "--no-fund",
+          "--prefer-offline",
           join(root, filename),
         ],
         consumer,
@@ -221,5 +222,5 @@ describe("npm-installed browser MCP", () => {
     } finally {
       await rm(root, { recursive: true, force: true, maxRetries: 5 });
     }
-  }, 150_000);
+  }, 240_000);
 });

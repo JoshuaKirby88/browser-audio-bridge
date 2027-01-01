@@ -2,8 +2,9 @@ name: Verify
 
 on:
   push:
-    branches: [main]
+    branches: [main, ci/portable-mcp]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -29,3 +30,21 @@ jobs:
       - run: node dist/cli.js doctor --loopback
       - run: pnpm test && pnpm test:e2e && pnpm test:e2e:controlled-regressions
       - run: npm pack --dry-run
+
+  portable-mcp:
+    name: Installed browser MCP (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: pnpm/action-setup@v4
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: pnpm exec vitest run tests/e2e/portable-mcp.test.ts

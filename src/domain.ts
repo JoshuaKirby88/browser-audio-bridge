@@ -1,3 +1,4 @@
+import { isAbsolute } from "node:path";
 import { Schema } from "effect";
 
 const brandString = <B extends string>(name: B) =>
@@ -19,7 +20,7 @@ export const Sha256 = Schema.String.pipe(
 );
 export type Sha256 = typeof Sha256.Type;
 export const AbsolutePath = Schema.String.pipe(
-  Schema.filter((s) => s.startsWith("/")),
+  Schema.filter(isAbsolute),
   Schema.brand("AbsolutePath"),
 );
 export type AbsolutePath = typeof AbsolutePath.Type;

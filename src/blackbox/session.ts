@@ -18,6 +18,7 @@ import type { PulseRoutes } from "./pulse/router.js";
 import type { RenderedOutputRecorder } from "./output-capture/capture.js";
 import type { SessionMicrophonePlayback } from "./microphone/playback.js";
 import type { BlackboxBrowser } from "./browser/controller.js";
+import { useBrowserAudio } from "./browser/portable.js";
 import {
   BlackboxArtifactFactory,
   BlackboxAudioCodec,
@@ -81,6 +82,28 @@ export interface PlaybackReceipt {
   durationMs: number;
 }
 
+type SessionRoutes = Pick<
+  PulseRoutes,
+  | "outputSink"
+  | "outputMonitor"
+  | "microphoneSink"
+  | "microphoneSource"
+  | "moduleIds"
+  | "release"
+> & {
+  backend?: "browser";
+};
+type SessionRecorder = Pick<RenderedOutputRecorder, "capture" | "close">;
+type SessionMicrophone = {
+  close(): Promise<void>;
+  play(...args: Parameters<SessionMicrophonePlayback["play"]>): Promise<{
+    startedAt: string;
+    endedAt: string;
+    durationMs: number;
+    process?: Awaited<ReturnType<SessionMicrophonePlayback["play"]>>["process"];
+  }>;
+};
+
 type SessionLifecycle =
   | { readonly _tag: "starting" }
   | { readonly _tag: "running" }
@@ -131,9 +154,9 @@ export class BrowserAudioSession {
   private constructor(
     readonly id: SessionId,
     private readonly store: ArtifactStore,
-    private readonly routes: PulseRoutes,
-    private readonly recorder: RenderedOutputRecorder,
-    private readonly microphone: SessionMicrophonePlayback,
+    private readonly routes: SessionRoutes,
+    private readonly recorder: SessionRecorder,
+    private readonly microphone: SessionMicrophone,
     private readonly browser: BlackboxBrowser,
     private readonly defaultTimeout: number,
     private readonly redactor: SensitiveDataRedactor,
@@ -151,11 +174,12 @@ export class BrowserAudioSession {
     services: BlackboxRuntimeServices,
     onStarting?: (cancel: (reason: unknown) => Promise<void>) => void,
   ): Promise<BrowserAudioSession> {
-    await services.preflight.check();
+    const portable = useBrowserAudio(input.audioBackend);
+    if (!portable) await services.preflight.check();
     const id = asId.session(`session-${randomUUID()}`),
       store = services.artifacts.create(resolve(input.artifactRoot), id);
-    let routes: PulseRoutes | undefined,
-      recorder: RenderedOutputRecorder | undefined,
+    let routes: SessionRoutes | undefined,
+      recorder: SessionRecorder | undefined,
       browser: BlackboxBrowser | undefined,
       session: BrowserAudioSession | undefined;
     let cancellationReason: HarnessError | undefined;
@@ -202,19 +226,43 @@ export class BrowserAudioSession {
     try {
       await store.initialize();
       checkCancellation();
-      routes = await services.pulse.createSessionRoutes(id);
-      checkCancellation();
-      recorder = services.output.create(routes.outputMonitor);
-      await recorder.start();
-      checkCancellation();
-      const target = new URL(input.url),
-        origins = [
+      const target = new URL(input.url);
+      const origins = [
+        ...new Set([
           target.origin,
           ...(input.additionalMicrophoneOrigins ?? []).map(
-            (x) => new URL(x).origin,
+            (url) => new URL(url).origin,
           ),
-        ];
-      browser = await services.browser.launch(routes, [...new Set(origins)]);
+        ]),
+      ];
+      let microphone: SessionMicrophone;
+      let codec = services.codec;
+      if (portable) {
+        const { openPortableAudio } = await import("./browser/portable.js");
+        const audio = await openPortableAudio(origins);
+        browser = audio.browser;
+        recorder = audio.recorder;
+        microphone = audio.microphone;
+        codec = { ...codec, normalize: audio.normalize };
+        routes = {
+          backend: "browser",
+          outputSink: "chromium-tab",
+          outputMonitor: "chromium-tab",
+          microphoneSink: "browser-test-microphone",
+          microphoneSource: "browser-test-microphone",
+          moduleIds: [],
+          release: async () => {},
+        };
+      } else {
+        routes = await services.pulse.createSessionRoutes(id);
+        checkCancellation();
+        const pulseRecorder = services.output.create(routes.outputMonitor);
+        recorder = pulseRecorder;
+        await pulseRecorder.start();
+        checkCancellation();
+        browser = await services.browser.launch(routes, origins);
+        microphone = services.microphone.create(routes.microphoneSink);
+      }
       checkCancellation();
       if (input.viewport) await browser.page.setViewportSize(input.viewport);
       const createdSession = new BrowserAudioSession(
@@ -222,11 +270,11 @@ export class BrowserAudioSession {
         store,
         routes,
         recorder,
-        services.microphone.create(routes.microphoneSink),
+        microphone,
         browser,
         input.timeoutMs ?? 30_000,
         services.redactors.create(),
-        services.codec,
+        codec,
         services.reports,
       );
       session = createdSession;
@@ -237,13 +285,14 @@ export class BrowserAudioSession {
         url: createdSession.redactor.redactUrl(input.url),
         mode: "blackbox",
       });
-      createdSession.emit("pulse.routesCreated", undefined, {
-        outputSink: routes.outputSink,
-        outputMonitor: routes.outputMonitor,
-        microphoneSink: routes.microphoneSink,
-        microphoneSource: routes.microphoneSource,
-        moduleIds: routes.moduleIds,
-      });
+      if (!portable)
+        createdSession.emit("pulse.routesCreated", undefined, {
+          outputSink: routes.outputSink,
+          outputMonitor: routes.outputMonitor,
+          microphoneSink: routes.microphoneSink,
+          microphoneSource: routes.microphoneSource,
+          moduleIds: routes.moduleIds,
+        });
       createdSession.emit("output.captureStarted", undefined, {
         source: routes.outputMonitor,
       });
@@ -648,7 +697,7 @@ export class BrowserAudioSession {
               durationMs: played.durationMs,
               startedAt: played.startedAt,
               endedAt: played.endedAt,
-              process: played.process,
+              ...(played.process ? { process: played.process } : {}),
             }),
           );
           return {
@@ -871,6 +920,7 @@ export class BrowserAudioSession {
       artifacts: [...this.store.artifacts],
       diagnostics: this.browser.diagnostics,
       routes: {
+        ...(this.routes.backend ? { backend: this.routes.backend } : {}),
         outputSink: this.routes.outputSink,
         microphoneSink: this.routes.microphoneSink,
         moduleIds: this.routes.moduleIds,
@@ -881,8 +931,11 @@ export class BrowserAudioSession {
     this.work.abort();
     const failures: unknown[] = [];
     await this.microphone.close().catch((error) => failures.push(error));
+    if (this.routes.backend === "browser")
+      await this.recorder.close().catch((error) => failures.push(error));
     await this.browser.close().catch((error) => failures.push(error));
-    await this.recorder.close().catch((error) => failures.push(error));
+    if (!this.routes.backend)
+      await this.recorder.close().catch((error) => failures.push(error));
     await this.outputSettled;
     await this.microphoneSettled;
     await this.store.flush();
@@ -953,7 +1006,7 @@ async function persistStartupFailure(input: {
   store: ArtifactStore;
   redactor: SensitiveDataRedactor;
   cause: unknown;
-  routes?: PulseRoutes;
+  routes?: SessionRoutes;
 }) {
   const now = new Date().toISOString();
   const message = input.redactor.redactText(
@@ -991,6 +1044,7 @@ async function persistStartupFailure(input: {
     artifacts: [...input.store.artifacts],
     diagnostics: { console: [], pageErrors: [], networkFailures: [] },
     routes: {
+      ...(input.routes?.backend ? { backend: input.routes.backend } : {}),
       outputSink: input.routes?.outputSink ?? "unavailable",
       microphoneSink: input.routes?.microphoneSink ?? "unavailable",
       moduleIds: input.routes?.moduleIds ?? [],

@@ -6,7 +6,13 @@ Give a coding agent a microphone and speaker capture in Chromium. The agent can 
 - **Speak.** Play a WAV through the virtual microphone while the website records.
 - **Verify.** Save audio clips, screenshots, and a timestamped session report. One call can start the site's recorder, play an answer, and stop recording, keeping delays between model turns out of the submission.
 
-## Install on Linux
+## Browser and audio backends
+
+On macOS and Windows, this checkout uses an installed Chrome browser or Edge on Windows. It starts a separate browser profile and needs no virtual audio driver, FFmpeg, or system recording configuration. Use the source build below to try this backend.
+
+The browser backend feeds audio into a synthetic microphone stream inside Chromium. It exercises website playback and recording. Hardware device selection and operating-system microphone permissions require a separate test.
+
+## Install the Linux release
 
 Use Node.js 22 or later, FFmpeg, and a running PulseAudio or PipeWire-Pulse user session. On Debian or Ubuntu, `sudo apt-get install ffmpeg pulseaudio-utils` installs the command-line audio tools. Keep your distribution's existing audio server.
 
@@ -38,7 +44,7 @@ Try asking the agent:
 
 > Use Browser Audio Bridge to test my voice notes app on http://localhost:3000. Capture what plays when you click Preview, then record the provided test WAV through the app’s microphone. Confirm the site saved it and report the artifact paths.
 
-Use localhost or HTTPS so Chromium exposes the microphone API. The browser is separate from your everyday Chrome profile. Current native support is Linux.
+Use localhost or HTTPS so Chromium exposes the microphone API. The browser is separate from your everyday Chrome profile.
 
 ## Development
 

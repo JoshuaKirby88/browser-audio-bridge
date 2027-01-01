@@ -15,6 +15,14 @@ export interface CapturedRegion {
   durationMs: number;
   thresholdDb: number;
 }
+export interface PcmCaptureOptions {
+  timeoutMs: number;
+  thresholdDb: number;
+  prerollMs: number;
+  trailingSilenceMs: number;
+  maxClipMs: number;
+  fromNow?: boolean;
+}
 export interface ActivityCursor {
   readonly scan: number;
   readonly activityStart: number;
@@ -106,71 +114,21 @@ export class PcmHistory {
     return bytes;
   }
 }
-export class RenderedOutputRecorder {
-  private child?: ChildProcess;
-  private stderr = "";
-  private spawnError?: Error;
+export class PcmOutputRecorder {
   private cursor = 0;
-  private waiting = false;
   private settled: Promise<void> | undefined;
-  private markSettled: (() => void) | undefined;
   private readonly history = new PcmHistory();
   private closed = false;
-  constructor(readonly source: string) {}
-  async start(): Promise<void> {
-    this.child = spawn(
-      "parec",
-      [
-        `--device=${this.source}`,
-        "--format=s16le",
-        "--latency-msec=50",
-        "--rate=48000",
-        "--channels=1",
-        "--raw",
-      ],
-      {
-        stdio: ["ignore", "pipe", "pipe"],
-        detached: true,
-        env: pulseClientEnvironment(),
-      },
-    );
-    this.child.stdout?.on("data", (chunk: Buffer) =>
-      this.history.append(chunk),
-    );
-    this.child.stderr?.on(
-      "data",
-      (c) => (this.stderr = (this.stderr + String(c)).slice(-4000)),
-    );
-    this.child.on("error", (e) => {
-      this.spawnError = e;
-      this.stderr = String(e);
-    });
-    await new Promise((r) => setTimeout(r, 250));
-    if (this.spawnError)
-      throw errors.dependency("parec could not start", {
-        check: "parec",
-        suggestion: "install PulseAudio client utilities",
-        cause: this.spawnError.message,
-      });
-    if (this.child.exitCode !== null)
-      throw errors.output("continuous Pulse speaker recorder exited", {
-        exitCode: this.child.exitCode,
-        stderr: this.stderr,
-      });
+  constructor(private readonly checkSource: () => void) {}
+  append(chunk: Buffer) {
+    if (!this.closed) this.history.append(chunk);
   }
-  async capture(options: {
-    timeoutMs: number;
-    thresholdDb: number;
-    prerollMs: number;
-    trailingSilenceMs: number;
-    maxClipMs: number;
-    fromNow?: boolean;
-  }): Promise<CapturedRegion> {
-    if (this.waiting)
+  async capture(options: PcmCaptureOptions): Promise<CapturedRegion> {
+    if (this.settled)
       throw errors.output("an output capture wait is already active");
-    this.waiting = true;
+    let markSettled!: () => void;
     this.settled = new Promise((resolve) => {
-      this.markSettled = resolve;
+      markSettled = resolve;
     });
     try {
       const deadline = Date.now() + options.timeoutMs;
@@ -183,14 +141,8 @@ export class RenderedOutputRecorder {
         scan: this.cursor,
       };
       while (Date.now() < deadline) {
-        if (
-          this.closed ||
-          this.child?.exitCode !== null ||
-          this.child.signalCode !== null
-        )
-          throw errors.output("speaker recorder stopped", {
-            stderr: this.stderr,
-          });
+        if (this.closed) throw errors.output("speaker recorder stopped");
+        this.checkSource();
         const endOffset = this.history.end;
         if (endOffset >= state.scan + FRAME_BYTES) {
           const base = state.scan;
@@ -222,16 +174,70 @@ export class RenderedOutputRecorder {
         thresholdDb: options.thresholdDb,
       });
     } finally {
-      this.waiting = false;
-      this.markSettled?.();
-      this.markSettled = undefined;
+      this.settled = undefined;
+      markSettled();
     }
   }
   async close(): Promise<void> {
     this.closed = true;
-    await terminate(this.child);
     await this.settled;
-    this.settled = undefined;
+  }
+}
+export class RenderedOutputRecorder {
+  private child?: ChildProcess;
+  private stderr = "";
+  private spawnError?: Error;
+  private readonly pcm = new PcmOutputRecorder(() => {
+    if (this.child?.exitCode !== null || this.child.signalCode !== null)
+      throw errors.output("speaker recorder stopped", { stderr: this.stderr });
+  });
+  constructor(readonly source: string) {}
+  async start(): Promise<void> {
+    this.child = spawn(
+      "parec",
+      [
+        `--device=${this.source}`,
+        "--format=s16le",
+        "--latency-msec=50",
+        "--rate=48000",
+        "--channels=1",
+        "--raw",
+      ],
+      {
+        stdio: ["ignore", "pipe", "pipe"],
+        detached: true,
+        env: pulseClientEnvironment(),
+      },
+    );
+    this.child.stdout?.on("data", (chunk: Buffer) => this.pcm.append(chunk));
+    this.child.stderr?.on(
+      "data",
+      (c) => (this.stderr = (this.stderr + String(c)).slice(-4000)),
+    );
+    this.child.on("error", (e) => {
+      this.spawnError = e;
+      this.stderr = String(e);
+    });
+    await new Promise((r) => setTimeout(r, 250));
+    if (this.spawnError)
+      throw errors.dependency("parec could not start", {
+        check: "parec",
+        suggestion: "install PulseAudio client utilities",
+        cause: this.spawnError.message,
+      });
+    if (this.child.exitCode !== null)
+      throw errors.output("continuous Pulse speaker recorder exited", {
+        exitCode: this.child.exitCode,
+        stderr: this.stderr,
+      });
+  }
+  capture(options: PcmCaptureOptions): Promise<CapturedRegion> {
+    return this.pcm.capture(options);
+  }
+  async close(): Promise<void> {
+    const settled = this.pcm.close();
+    await terminate(this.child);
+    await settled;
   }
 }
 export class RenderedOutputCapture extends Context.Tag("RenderedOutputCapture")<

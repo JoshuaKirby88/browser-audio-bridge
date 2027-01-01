@@ -752,10 +752,21 @@ describe("review regression probes", () => {
         join(root, "package.json"),
         JSON.stringify({ private: true }),
       );
-      await execute("pnpm", ["add", "--offline", tarball], {
-        cwd: root,
-        timeout: 30000,
-      });
+      await execute(
+        "npm",
+        [
+          "install",
+          "--ignore-scripts",
+          "--no-audit",
+          "--no-fund",
+          "--prefer-offline",
+          tarball,
+        ],
+        {
+          cwd: root,
+          timeout: 45_000,
+        },
+      );
       const packageRoot = join(root, "node_modules/browser-audio-bridge");
       const scenario = join(
         packageRoot,

@@ -10,7 +10,7 @@ The Chromium sandbox is enabled by default. The server grants microphone permiss
 
 At the trust boundary, URL credentials are removed and sensitive query values are replaced with `[REDACTED]`. Console/page/network messages redact common token, API key, password, and session assignments. Filled values are never placed in events, and navigate URLs are redacted before persistence. Avoid placing secrets in visible page text or user-chosen local filenames.
 
-Each session owns two Pulse null sinks and a virtual source, their exact numeric module IDs, Chromium, one `parec` output recorder, and at most one `paplay` microphone child. Only Chromium receives the route environment. Shutdown terminates and drains microphone playback, closes Chromium, terminates and drains capture, unloads only owned module IDs in reverse order, and verifies unchanged Pulse defaults. The same sequence runs on fatal resource failure, explicit cleanup, disconnect, `SIGINT`, and `SIGTERM`; cleanup errors are recorded as structured suppressed causes without replacing the initiating failure.
+Each session owns two Pulse null sinks and a virtual source, their exact numeric module IDs, Chromium, one `parec` output recorder, and at most one `paplay` microphone child. Only Chromium receives the route environment. Shutdown terminates and drains microphone playback, closes Chromium, terminates and drains capture, and unloads only owned module IDs in reverse order. The bridge leaves the choice of system defaults to Pulse. The same sequence runs on fatal resource failure, explicit cleanup, disconnect, `SIGINT`, and `SIGTERM`; cleanup errors are recorded as structured suppressed causes without replacing the initiating failure.
 
 Cleanup is deliberately narrow:
 

@@ -165,18 +165,6 @@ async function acquireSessionRoutes(
         suppressed.push(pulseCause(error));
       }
     }
-    const after = await pulseDefaults(command).catch((error) => {
-      suppressed.push(pulseCause(error));
-      return undefined;
-    });
-    if (
-      after &&
-      (after.sink !== defaults.sink || after.source !== defaults.source)
-    )
-      suppressed.push({
-        name: "PulseDefaultChanged",
-        message: "Pulse defaults changed during partial route acquisition",
-      });
     throw errors.pulse("private Pulse route acquisition failed", {
       cause: String(cause),
       ...(suppressed.length ? { suppressed } : {}),
@@ -196,18 +184,8 @@ async function acquireSessionRoutes(
         } catch (e) {
           failures.push(pulseCause(e));
         }
-      const after = await pulseDefaults(command).catch((e) => {
-        failures.push(pulseCause(e));
-        return undefined;
-      });
-      if (
-        after &&
-        (after.sink !== defaults.sink || after.source !== defaults.source)
-      )
-        failures.push({
-          name: "PulseDefaultChanged",
-          message: "Pulse default sink/source changed during session",
-        });
+      // Pulse can elect a new default as devices appear or disappear. Only
+      // the module IDs acquired by this session are part of its teardown.
       if (failures.length)
         throw errors.pulse("failed to release private Pulse routes", {
           failures,

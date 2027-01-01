@@ -9,17 +9,17 @@ Linux uses PulseAudio or PipeWire-Pulse by default. Pass `audioBackend: "browser
 ## Install from source
 
 ```bash
-git clone https://github.com/JoshuaKirby88/browser-audio-bridge.git
+git clone --branch ci/portable-mcp https://github.com/JoshuaKirby88/browser-audio-bridge.git
 cd browser-audio-bridge
 pnpm install --frozen-lockfile
 pnpm build
-# On Linux, install Playwright Chromium.
-node dist/cli.js install-browser
 node dist/cli.js doctor --loopback
 node dist/cli.js demo
 ```
 
-When using a source checkout, set the MCP command to `node` and its arguments to `["/absolute/path/to/browser-audio-bridge/dist/cli.js", "mcp"]`. Keep the pinned Chromium installed for whichever package version or checkout you use.
+On Linux, run `node dist/cli.js install-browser` before the loopback check. On macOS and Windows, use the same command if there is no compatible browser already installed.
+
+When using a source checkout, set the MCP command to `node` and its arguments to `["/absolute/path/to/browser-audio-bridge/dist/cli.js", "mcp"]`.
 
 ## Other MCP hosts
 

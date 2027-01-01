@@ -8,7 +8,7 @@ Give a coding agent a microphone and speaker capture in Chromium. The agent can 
 
 ## Browser and audio backends
 
-On macOS and Windows, this checkout uses an installed Chrome browser or Edge on Windows. It starts a separate browser profile and needs no virtual audio driver, FFmpeg, or system recording configuration. Use the source build below to try this backend.
+On macOS and Windows, this checkout uses an installed Chrome browser or Edge on Windows. It starts a separate browser profile and needs no virtual audio driver, FFmpeg, or system recording configuration. [Build from source](docs/install.md#install-from-source) to try this backend.
 
 The browser backend feeds audio into a synthetic microphone stream inside Chromium. It exercises website playback and recording. Hardware device selection and operating-system microphone permissions require a separate test.
 
@@ -28,7 +28,7 @@ If Chromium reports missing system libraries, run `install-browser --with-deps` 
 
 ## Connect a coding agent
 
-For Codex, add this to `~/.codex/config.toml`:
+To connect the published Linux release to Codex, add this to `~/.codex/config.toml`:
 
 ```toml
 [mcp_servers.browser_audio]

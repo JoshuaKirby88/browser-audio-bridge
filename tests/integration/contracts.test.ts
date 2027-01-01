@@ -26,6 +26,8 @@ describe("contracts", () => {
       [
         "act_on_page",
         "capture_site_audio",
+        "start_capture",
+        "await_capture",
         "finish_session",
         "inject_microphone_audio",
         "observe_page",

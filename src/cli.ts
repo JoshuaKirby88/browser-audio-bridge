@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 import { createInterface } from "node:readline";
 import { rm, stat } from "node:fs/promises";
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { homedir } from "node:os";
 import { chromium } from "playwright";
 import { ffmpegAvailable, normalizeAudio } from "./audio/codec.js";
 import { parseCanonicalWav } from "./audio/wav.js";
@@ -19,7 +21,10 @@ import {
   runBlackboxScenario,
 } from "./blackbox/application.js";
 import { cancelAllBlackboxResources } from "./blackbox/session.js";
-import { BlackboxSessionDispatcher } from "./blackbox/protocol.js";
+import { blackboxDispatcherFromEnv } from "./blackbox/protocol.js";
+import { createRequire } from "node:module";
+import { execFileSync } from "node:child_process";
+import { version } from "./version.js";
 
 const args = process.argv.slice(2);
 const command = args[0];
@@ -181,13 +186,17 @@ async function doctor() {
     }
   }
   try {
-    const browser = await chromium.launch({ headless: true });
+    const browser = await chromium.launch({
+      headless: true,
+      channel: "chromium",
+      chromiumSandbox: process.env.BAB_CHROMIUM_SANDBOX !== "off",
+    });
     await browser.close();
     checks.chromium.ok = true;
   } catch (e) {
     checks.chromium.error = doctorError(e);
     checks.chromium.suggestion =
-      "run `pnpm exec playwright install chromium` for this package version";
+      "run `browser-audio-bridge install-browser` for this package version";
   }
   const ok = Object.values(checks).every((check) => check.ok);
   output({ ok, checks });
@@ -199,9 +208,22 @@ function doctorError(error: unknown): unknown {
     : { message: error instanceof Error ? error.message : String(error) };
 }
 async function run() {
-  const url = option("--url"),
-    scenarioPath = option("--scenario"),
-    artifacts = option("--artifacts");
+  const demo = command === "demo";
+  const url = demo ? "http://127.0.0.1:0" : option("--url"),
+    scenarioPath = demo
+      ? fileURLToPath(
+          new URL(
+            "../fixtures/speaking-site/scenarios/blackbox-two-turn.json",
+            import.meta.url,
+          ),
+        )
+      : option("--scenario"),
+    artifacts =
+      option("--artifacts") ??
+      (demo
+        ? (process.env.BAB_ARTIFACT_ROOT ??
+          resolve(homedir(), ".local/state/browser-audio-bridge"))
+        : undefined);
   if (!url || !scenarioPath || !artifacts)
     throw errors.invalid("run requires --url, --scenario, and --artifacts");
   const mode = option("--mode") ?? "blackbox";
@@ -234,7 +256,7 @@ async function run() {
     if (scenario.fixture) {
       const parsed = new URL(url);
       fixture = await startFixture(
-        scenario.fixture.port ?? Number(parsed.port || 0),
+        demo ? 0 : (scenario.fixture.port ?? Number(parsed.port || 0)),
         undefined,
         mode,
       );
@@ -290,7 +312,7 @@ async function stdio(mcp = false) {
       ? new controlledProtocol!.SessionDispatcher(
           args.includes("--offline-providers"),
         )
-      : new BlackboxSessionDispatcher(args.includes("--offline-providers"));
+      : blackboxDispatcherFromEnv(args.includes("--offline-providers"));
   const close = async (reason: HarnessError) => {
     await dispatcher.close(reason);
   };
@@ -398,16 +420,51 @@ async function clean() {
   await rm(safe, { recursive: true, force: true });
   output({ ok: true, removed: safe });
 }
+const usage = `Browser Audio Bridge ${version}
+  install-browser [--with-deps]   Install this version's Playwright Chromium
+  doctor --loopback              Check browser and native audio routing
+  mcp [--stdio]                  Start the MCP server on stdin/stdout
+  session --stdio                Start an NDJSON session server
+  demo [--artifacts DIR]         Run the bundled two-turn local website demo
+  run --url URL --scenario FILE --artifacts DIR
+  clean --root DIR --artifacts DIR --older-than AGE
+`;
+
 try {
-  if (command === "doctor") await doctor();
-  else if (command === "run") await run();
-  else if (command === "session" && args.includes("--stdio")) await stdio();
-  else if (command === "mcp" && args.includes("--stdio")) await stdio(true);
-  else if (command === "clean") await clean();
-  else
-    throw errors.invalid(
-      "usage: browser-audio-bridge doctor|run|session --stdio|mcp --stdio|clean",
+  if (!command || command === "--help" || command === "-h")
+    process.stdout.write(usage);
+  else if (command === "--version") process.stdout.write(`${version}\n`);
+  else if (command === "install-browser") {
+    const playwright = createRequire(import.meta.url).resolve(
+      "playwright/package.json",
     );
+    const cli = resolve(dirname(playwright), "cli.js");
+    execFileSync(
+      process.execPath,
+      [
+        cli,
+        "install",
+        "chromium",
+        ...args
+          .slice(1)
+          .filter(
+            (argument) =>
+              argument === "--with-deps" || argument === "--dry-run",
+          ),
+      ],
+      { stdio: "inherit" },
+    );
+  } else if (command === "doctor") await doctor();
+  else if (command === "run" || command === "demo") await run();
+  else if (command === "session" && args.includes("--stdio")) await stdio();
+  else if (command === "mcp") await stdio(true);
+  else if (command === "clean") await clean();
+  else throw errors.invalid("unknown command; run browser-audio-bridge --help");
 } catch (error) {
-  failure(error);
+  if (command === "mcp") {
+    process.stderr.write(
+      `browser-audio-bridge: ${error instanceof Error ? error.message : String(error)}\n`,
+    );
+    process.exitCode = isHarnessError(error) ? error.exitCode : 1;
+  } else failure(error);
 }

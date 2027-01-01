@@ -46,7 +46,7 @@ describe("default NDJSON transport", () => {
     }
   });
 
-  it("starts, observes, and finishes black-box mode without a mode flag", async () => {
+  it("recovers from UI errors and captures audio asynchronously over NDJSON", async () => {
     const root = await mkdtemp(join(tmpdir(), "bab-ndjson-"));
     const fixture = await startSpeakingFixture({ mode: "blackbox" });
     const defaults = await pulseDefaults();
@@ -69,7 +69,12 @@ describe("default NDJSON transport", () => {
       const started = await command({
         id: "1",
         method: "start_session",
-        params: { url: fixture.url, artifactRoot: root, timeoutMs: 10_000 },
+        params: {
+          url: fixture.url,
+          artifactRoot: root,
+          timeoutMs: 10_000,
+          viewport: { width: 900, height: 700 },
+        },
       });
       expect(started.ok).toBe(true);
       const sessionId = (started.result as { sessionId: string }).sessionId;
@@ -79,6 +84,75 @@ describe("default NDJSON transport", () => {
         params: { sessionId },
       });
       expect(observation).toMatchObject({ ok: true, id: "2" });
+      const missing = await command({
+        id: "missing",
+        method: "act_on_page",
+        params: {
+          sessionId,
+          action: {
+            type: "click",
+            locator: { by: "css", value: "#does-not-exist" },
+          },
+        },
+      });
+      expect(missing).toMatchObject({
+        ok: false,
+        error: { tag: "LocatorNotFoundError" },
+      });
+      const waitFailure = await command({
+        id: "wait-failure",
+        method: "wait_for_page",
+        params: {
+          sessionId,
+          condition: {
+            type: "visibleInViewport",
+            locator: { by: "css", value: "#does-not-exist" },
+          },
+          timeoutMs: 100,
+        },
+      });
+      expect(waitFailure.ok).toBe(false);
+      const initial = await command({
+        id: "initial-audio",
+        method: "capture_site_audio",
+        params: { sessionId, options: { timeoutMs: 10000 } },
+      });
+      expect(initial.ok).toBe(true);
+      const capture = await command({
+        id: "capture",
+        method: "start_capture",
+        params: { sessionId, options: { timeoutMs: 10000 } },
+      });
+      expect(capture.ok).toBe(true);
+      const operationId = (capture.result as { operationId: string })
+        .operationId;
+      const replay = await command({
+        id: "replay",
+        method: "act_on_page",
+        params: {
+          sessionId,
+          action: {
+            type: "click",
+            locator: { by: "role", role: "button", name: "Replay prompt" },
+          },
+        },
+      });
+      expect(replay.ok).toBe(true);
+      const audio = await command({
+        id: "audio",
+        method: "await_capture",
+        params: { sessionId, operationId },
+      });
+      expect(audio).toMatchObject({
+        ok: true,
+        result: { kind: "audio", metadata: { operationId } },
+      });
+      const pendingCapture = await command({
+        id: "pending",
+        method: "start_capture",
+        params: { sessionId, options: { timeoutMs: 10000 } },
+      });
+      expect(pendingCapture.ok).toBe(true);
       const finished = await command({
         id: "3",
         method: "finish_session",
@@ -100,5 +174,5 @@ describe("default NDJSON transport", () => {
       await fixture.close();
       await rm(root, { recursive: true, force: true });
     }
-  }, 20_000);
+  }, 30_000);
 });

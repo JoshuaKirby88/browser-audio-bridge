@@ -11,7 +11,7 @@ import { RenderedOutputRecorder } from "./output-capture/capture.js";
 type Recorder = Pick<RenderedOutputRecorder, "start" | "capture" | "close">;
 export interface DoctorLoopbackDependencies {
   readonly createRoutes: (id: string) => Promise<PulseRoutes>;
-  readonly createRecorder: (source: string, spool: string) => Recorder;
+  readonly createRecorder: (source: string) => Recorder;
   readonly play: (sink: string, wavPath: string) => Promise<void>;
   readonly normalize: (
     recordedPath: string,
@@ -22,7 +22,7 @@ export interface DoctorLoopbackDependencies {
 
 const liveDoctorDependencies: DoctorLoopbackDependencies = {
   createRoutes: createSessionRoutes,
-  createRecorder: (source, spool) => new RenderedOutputRecorder(source, spool),
+  createRecorder: (source) => new RenderedOutputRecorder(source),
   play: async (sink, wavPath) => {
     await runProcess(
       "paplay",
@@ -81,7 +81,6 @@ export async function doctorLoopback(
     routes = createdRoutes;
     const createdRecorder = dependencies.createRecorder(
       createdRoutes.outputMonitor,
-      resolve(root, "capture.raw"),
     );
     recorder = createdRecorder;
     await dependencyProbe(

@@ -1,7 +1,7 @@
 {
   "name": "browser-audio-bridge",
   "version": "0.1.0",
-  "description": "Headless Chromium audio test harness for speaking-test sites",
+  "description": "Give coding agents browser audio input and output through MCP",
   "type": "module",
   "engines": {
     "node": ">=22"
@@ -35,7 +35,8 @@
     "fixtures/speaking-site/scenarios/blackbox-two-turn.json",
     "README.md",
     "LICENSE",
-    "docs"
+    "docs",
+    "server.json"
   ],
   "scripts": {
     "build": "node scripts/clean-dist.mjs && tsc -p tsconfig.build.json && node scripts/make-executable.mjs",
@@ -44,7 +45,7 @@
     "lint": "eslint .",
     "typecheck": "tsc --noEmit",
     "test": "vitest run --exclude 'tests/e2e/**'",
-    "test:e2e": "pnpm build && vitest run --no-file-parallelism tests/e2e/blackbox.test.ts tests/e2e/errors.test.ts tests/e2e/transport.test.ts tests/e2e/package.test.ts",
+    "test:e2e": "pnpm build && vitest run --no-file-parallelism tests/e2e/blackbox.test.ts tests/e2e/errors.test.ts tests/e2e/transport.test.ts tests/e2e/package.test.ts tests/e2e/installed-mcp.test.ts",
     "test:e2e:controlled-regressions": "vitest run tests/e2e/two-turn.test.ts tests/e2e/revision-regressions.test.ts",
     "browser-audio-bridge": "tsx src/cli.ts"
   },
@@ -63,5 +64,24 @@
     "typescript": "5.9.3",
     "typescript-eslint": "8.67.0",
     "vitest": "3.2.7"
-  }
+  },
+  "license": "MIT",
+  "mcpName": "io.github.joshuakirby88/browser-audio-bridge",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/JoshuaKirby88/browser-audio-bridge.git"
+  },
+  "homepage": "https://github.com/JoshuaKirby88/browser-audio-bridge#readme",
+  "bugs": {
+    "url": "https://github.com/JoshuaKirby88/browser-audio-bridge/issues"
+  },
+  "keywords": [
+    "mcp",
+    "browser",
+    "audio",
+    "playwright",
+    "speech-to-text",
+    "text-to-speech",
+    "testing"
+  ]
 }

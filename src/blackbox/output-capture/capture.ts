@@ -1,7 +1,5 @@
 import { Context, Layer } from "effect";
 import { spawn, type ChildProcess } from "node:child_process";
-import { readFile, rm, stat } from "node:fs/promises";
-import { openSync, closeSync } from "node:fs";
 import { errors } from "../../domain.js";
 import { encodePcm16Wav } from "../../audio/wav.js";
 import { terminate } from "../process.js";
@@ -32,13 +30,14 @@ export function scanPcmActivity(
     trailingSilenceMs: number;
     maxClipMs: number;
   },
+  pcmOffset = 0,
 ) {
   const threshold = Math.pow(10, options.thresholdDb / 20) * 32767;
   let { scan, activityStart, lastActive } = state;
-  for (; scan + FRAME_BYTES <= pcm.length; scan += FRAME_BYTES) {
+  for (; scan + FRAME_BYTES <= pcmOffset + pcm.length; scan += FRAME_BYTES) {
     let sum = 0;
     for (let i = scan; i < scan + FRAME_BYTES; i += 2) {
-      const value = pcm.readInt16LE(i);
+      const value = pcm.readInt16LE(i - pcmOffset);
       sum += value * value;
     }
     const active = Math.sqrt(sum / (FRAME_BYTES / 2)) >= threshold;
@@ -60,7 +59,7 @@ export function scanPcmActivity(
       ) {
         const start = Math.max(cursor, activityStart - options.prerollMs * 96),
           end = Math.min(
-            pcm.length,
+            pcmOffset + pcm.length,
             lastActive + options.trailingSilenceMs * 96,
           );
         return {
@@ -72,6 +71,41 @@ export function scanPcmActivity(
   }
   return { state: { scan, activityStart, lastActive } };
 }
+// Keep enough history for the maximum clip, preroll and trailing silence.
+export class PcmHistory {
+  private endOffset = 0;
+  private readonly bytes: Buffer;
+  constructor(size = FRAME_BYTES * 20 * 130) {
+    this.bytes = Buffer.allocUnsafe(size);
+  }
+  get end() {
+    return this.endOffset;
+  }
+  get start() {
+    return Math.max(0, this.end - this.bytes.length);
+  }
+  append(chunk: Buffer) {
+    const tail = chunk.subarray(Math.max(0, chunk.length - this.bytes.length));
+    const position =
+      (this.end + chunk.length - tail.length) % this.bytes.length;
+    const first = Math.min(tail.length, this.bytes.length - position);
+    tail.copy(this.bytes, position, 0, first);
+    tail.copy(this.bytes, 0, first);
+    this.endOffset += chunk.length;
+  }
+  read(start: number, end: number): Buffer {
+    if (start < this.start || end > this.end || end < start)
+      throw errors.clipLimit(
+        "capture no longer fits the rolling audio history",
+      );
+    const bytes = Buffer.allocUnsafe(end - start);
+    const position = start % this.bytes.length;
+    const first = Math.min(bytes.length, this.bytes.length - position);
+    this.bytes.copy(bytes, 0, position, position + first);
+    this.bytes.copy(bytes, first, 0, bytes.length - first);
+    return bytes;
+  }
+}
 export class RenderedOutputRecorder {
   private child?: ChildProcess;
   private stderr = "";
@@ -80,28 +114,29 @@ export class RenderedOutputRecorder {
   private waiting = false;
   private settled: Promise<void> | undefined;
   private markSettled: (() => void) | undefined;
-  constructor(
-    readonly source: string,
-    readonly spoolPath: string,
-  ) {}
+  private readonly history = new PcmHistory();
+  private closed = false;
+  constructor(readonly source: string) {}
   async start(): Promise<void> {
-    const fd = openSync(this.spoolPath, "wx", 0o600);
     this.child = spawn(
       "parec",
       [
         `--device=${this.source}`,
         "--format=s16le",
+        "--latency-msec=50",
         "--rate=48000",
         "--channels=1",
         "--raw",
       ],
       {
-        stdio: ["ignore", fd, "pipe"],
+        stdio: ["ignore", "pipe", "pipe"],
         detached: true,
         env: pulseClientEnvironment(),
       },
     );
-    closeSync(fd);
+    this.child.stdout?.on("data", (chunk: Buffer) =>
+      this.history.append(chunk),
+    );
     this.child.stderr?.on(
       "data",
       (c) => (this.stderr = (this.stderr + String(c)).slice(-4000)),
@@ -129,6 +164,7 @@ export class RenderedOutputRecorder {
     prerollMs: number;
     trailingSilenceMs: number;
     maxClipMs: number;
+    fromNow?: boolean;
   }): Promise<CapturedRegion> {
     if (this.waiting)
       throw errors.output("an output capture wait is already active");
@@ -138,27 +174,40 @@ export class RenderedOutputRecorder {
     });
     try {
       const deadline = Date.now() + options.timeoutMs;
+      if (options.fromNow) this.cursor = Math.ceil(this.history.end / 2) * 2;
+      else if (this.cursor < this.history.start)
+        this.cursor = Math.ceil(this.history.start / 2) * 2;
       let state: ActivityCursor = {
         activityStart: -1,
         lastActive: -1,
         scan: this.cursor,
       };
       while (Date.now() < deadline) {
-        if (this.child?.exitCode !== null)
+        if (
+          this.closed ||
+          this.child?.exitCode !== null ||
+          this.child.signalCode !== null
+        )
           throw errors.output("speaker recorder stopped", {
             stderr: this.stderr,
           });
-        const size = (await stat(this.spoolPath).catch(() => ({ size: 0 })))
-          .size;
-        if (size >= state.scan + FRAME_BYTES) {
-          const pcm = await readFile(this.spoolPath);
-          const scanned = scanPcmActivity(pcm, this.cursor, state, options);
+        const endOffset = this.history.end;
+        if (endOffset >= state.scan + FRAME_BYTES) {
+          const base = state.scan;
+          const pcm = this.history.read(base, endOffset);
+          const scanned = scanPcmActivity(
+            pcm,
+            Math.max(this.cursor, Math.ceil(this.history.start / 2) * 2),
+            state,
+            options,
+            base,
+          );
           state = scanned.state;
           if (scanned.completed) {
             const { start, end, durationMs } = scanned.completed;
             this.cursor = end;
             return {
-              wav: encodePcm16Wav(pcm.subarray(start, end), RATE, 1),
+              wav: encodePcm16Wav(this.history.read(start, end), RATE, 1),
               startMs: start / 96,
               endMs: end / 96,
               durationMs,
@@ -179,19 +228,19 @@ export class RenderedOutputRecorder {
     }
   }
   async close(): Promise<void> {
+    this.closed = true;
     await terminate(this.child);
     await this.settled;
     this.settled = undefined;
-    await rm(this.spoolPath, { force: true });
   }
 }
 export class RenderedOutputCapture extends Context.Tag("RenderedOutputCapture")<
   RenderedOutputCapture,
-  { create: (source: string, spool: string) => RenderedOutputRecorder }
+  { create: (source: string) => RenderedOutputRecorder }
 >() {}
 export const RenderedOutputCaptureLive = Layer.succeed(
   RenderedOutputCapture,
   RenderedOutputCapture.of({
-    create: (s, p) => new RenderedOutputRecorder(s, p),
+    create: (source) => new RenderedOutputRecorder(source),
   }),
 );

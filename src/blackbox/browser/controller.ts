@@ -1,3 +1,4 @@
+import { inspectElements } from "./actionability.js";
 import { Context, Layer } from "effect";
 import {
   chromium,
@@ -17,13 +18,18 @@ export interface BrowserDiagnostics {
   networkFailures: string[];
 }
 export class BlackboxBrowser {
+  private crashed = false;
   private diagnosticSink?: (tag: string, message: string) => void;
   constructor(
     readonly browser: Browser,
     readonly context: BrowserContext,
     readonly page: Page,
     readonly diagnostics: BrowserDiagnostics,
-  ) {}
+  ) {
+    page.on("crash", () => {
+      this.crashed = true;
+    });
+  }
   setDiagnosticSink(sink: (tag: string, message: string) => void) {
     this.diagnosticSink = sink;
   }
@@ -61,6 +67,46 @@ export class BlackboxBrowser {
       });
     return locator;
   }
+  isUsable() {
+    return !this.crashed && this.browser.isConnected() && !this.page.isClosed();
+  }
+  async interactiveElements(includeUnavailable = false) {
+    const elements = await this.page
+      .locator(
+        [
+          "button",
+          "a[href]",
+          "input",
+          "select",
+          "textarea",
+          "[tabindex]",
+          '[contenteditable="true"]',
+          ...[
+            "button",
+            "link",
+            "checkbox",
+            "combobox",
+            "listbox",
+            "menuitem",
+            "menuitemcheckbox",
+            "menuitemradio",
+            "option",
+            "radio",
+            "searchbox",
+            "slider",
+            "spinbutton",
+            "switch",
+            "tab",
+            "textbox",
+            "treeitem",
+          ].map((role) => `[role="${role}"]`),
+        ].join(", "),
+      )
+      .evaluateAll(inspectElements);
+    return elements
+      .filter((element) => includeUnavailable || element.actionable)
+      .slice(0, 200);
+  }
   async act(action: PageAction, timeoutMs: number): Promise<void> {
     try {
       if (action.type === "navigate") {
@@ -70,13 +116,59 @@ export class BlackboxBrowser {
         });
         return;
       }
+      if (action.type === "setViewport") {
+        await this.page.setViewportSize(action.viewport);
+        return;
+      }
+      if (action.type === "scroll") {
+        if (action.locator) {
+          const target = await this.strict(action.locator);
+          await target.evaluate(
+            (el, delta) =>
+              el.scrollBy({
+                left: delta.deltaX,
+                top: delta.deltaY,
+                behavior: "instant",
+              }),
+            action,
+          );
+        } else {
+          await this.page.evaluate(
+            (delta) =>
+              window.scrollBy({
+                left: delta.deltaX,
+                top: delta.deltaY,
+                behavior: "instant",
+              }),
+            action,
+          );
+        }
+        return;
+      }
       const l = await this.strict(action.locator);
+      const [state] = await l.evaluateAll(inspectElements);
+      if (!state?.actionable)
+        throw errors.action("element is not actionable in the viewport", {
+          locator: action.locator,
+          state,
+        });
       if (action.type === "click") await l.click({ timeout: timeoutMs });
       else if (action.type === "fill")
         await l.fill(action.value, { timeout: timeoutMs });
-      else if (action.type === "press")
+      else if (action.type === "press") {
+        await l.focus({ timeout: timeoutMs });
+        if (
+          !(await l.evaluate(
+            (el) =>
+              el === document.activeElement ||
+              el.contains(document.activeElement),
+          ))
+        )
+          throw errors.action("element did not receive keyboard focus", {
+            locator: action.locator,
+          });
         await l.press(action.key, { timeout: timeoutMs });
-      else if (action.type === "selectOption")
+      } else if (action.type === "selectOption")
         await l.selectOption(action.value, { timeout: timeoutMs });
       else if (action.type === "check") await l.check({ timeout: timeoutMs });
       else await l.uncheck({ timeout: timeoutMs });
@@ -90,7 +182,37 @@ export class BlackboxBrowser {
   }
   async wait(condition: PageCondition, timeoutMs: number): Promise<void> {
     try {
-      if (condition.type === "networkIdle")
+      if (
+        condition.type === "visibleInViewport" ||
+        condition.type === "actionable" ||
+        condition.type === "enabled" ||
+        condition.type === "disabled"
+      ) {
+        const deadline = performance.now() + timeoutMs;
+        const locator = this.locator(condition.locator);
+        const predicate = {
+          visibleInViewport: (
+            state: ReturnType<typeof inspectElements>[number],
+          ) => state.visibleInViewport,
+          actionable: (state: ReturnType<typeof inspectElements>[number]) =>
+            state.actionable,
+          enabled: (state: ReturnType<typeof inspectElements>[number]) =>
+            state.enabled,
+          disabled: (state: ReturnType<typeof inspectElements>[number]) =>
+            state.disabled,
+        }[condition.type];
+        while (true) {
+          const states = await locator.evaluateAll(inspectElements);
+          if (states.length > 1)
+            throw errors.locatorAmbiguous("locator matched multiple elements", {
+              locator: condition.locator,
+            });
+          if (states[0] && predicate(states[0])) break;
+          if (performance.now() >= deadline)
+            throw new Error(`${condition.type} wait timed out`);
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+      } else if (condition.type === "networkIdle")
         await this.page.waitForLoadState("networkidle", { timeout: timeoutMs });
       else if (condition.type === "url")
         await this.page.waitForURL(condition.value, { timeout: timeoutMs });
@@ -104,25 +226,11 @@ export class BlackboxBrowser {
           .getByText(condition.value, { exact: false })
           .first()
           .waitFor({ state: "hidden", timeout: timeoutMs });
-      else if (
-        condition.type === "visible" ||
-        condition.type === "hidden" ||
-        condition.type === "enabled" ||
-        condition.type === "disabled"
-      ) {
-        const l = await this.strict(condition.locator);
-        if (condition.type === "visible" || condition.type === "hidden")
-          await l.waitFor({ state: condition.type, timeout: timeoutMs });
-        else {
-          const wanted = condition.type === "enabled";
-          const deadline = Date.now() + timeoutMs;
-          while ((await l.isEnabled()) !== wanted) {
-            if (Date.now() >= deadline)
-              throw new Error("enabled-state wait timed out");
-            await new Promise((resolve) => setTimeout(resolve, 50));
-          }
-        }
-      }
+      else if (condition.type === "visible" || condition.type === "hidden")
+        await this.locator(condition.locator).waitFor({
+          state: condition.type,
+          timeout: timeoutMs,
+        });
     } catch (cause) {
       if (isHarnessError(cause)) throw cause;
       throw errors.condition("page condition was not satisfied", {
@@ -144,6 +252,8 @@ export async function launchBrowser(
   try {
     browser = await chromium.launch({
       headless: true,
+      channel: "chromium",
+      chromiumSandbox: process.env.BAB_CHROMIUM_SANDBOX !== "off",
       handleSIGINT: false,
       handleSIGTERM: false,
       handleSIGHUP: false,
@@ -151,7 +261,6 @@ export async function launchBrowser(
       args: [
         "--autoplay-policy=no-user-gesture-required",
         "--disable-features=AudioServiceOutOfProcess",
-        "--use-fake-ui-for-media-stream",
       ],
       env: {
         ...pulseClientEnvironment(),

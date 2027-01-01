@@ -1,6 +1,7 @@
 import { Cause, Context, Effect, Exit, Layer, Option, Scope } from "effect";
 import { randomUUID } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { open } from "node:fs/promises";
 import { resolve } from "node:path";
 import type { ArtifactStore } from "../artifacts/store.js";
 import type { SensitiveDataRedactor } from "../artifacts/redactor.js";
@@ -28,7 +29,10 @@ import {
 import { BlackboxDependencyPreflight } from "./preflight.js";
 import { PulseAudioRouter } from "./pulse/router.js";
 import { RenderedOutputCapture } from "./output-capture/capture.js";
-import { MicrophonePlayback } from "./microphone/playback.js";
+import {
+  MicrophonePlayback,
+  validateMicrophoneDeadline,
+} from "./microphone/playback.js";
 import { BlackboxBrowserController } from "./browser/controller.js";
 import {
   BlackboxOutputWaitEffectSchema,
@@ -41,6 +45,7 @@ import {
   type OutputWaitOptions,
   type PageAction,
   type PageCondition,
+  type PageLocator,
   type StartSessionOptions,
   type DecodedStartSessionOptions,
 } from "./types.js";
@@ -53,7 +58,12 @@ export interface GenericPageObservation {
   interactiveElements: readonly {
     role: string;
     name: string;
+    locator?: PageLocator;
     disabled: boolean;
+    present: boolean;
+    visibleInViewport: boolean;
+    enabled: boolean;
+    actionable: boolean;
   }[];
   screenshot: Artifact;
 }
@@ -108,6 +118,10 @@ export class BrowserAudioSession {
   private lifecycle: SessionLifecycle = { _tag: "starting" };
   private actionState: OperationState = { _tag: "idle" };
   private outputState: OperationState = { _tag: "idle" };
+  private outputSettled: Promise<void> | undefined;
+  private microphoneSettled: Promise<void> | undefined;
+  private completion: Promise<BlackboxReport> | undefined;
+  private recordingOperation: string | undefined;
   private microphoneState: OperationState = { _tag: "idle" };
   private cancellation: Promise<void> | undefined;
   private readonly resourceFinalizer = (reason: HarnessError) =>
@@ -190,10 +204,7 @@ export class BrowserAudioSession {
       checkCancellation();
       routes = await services.pulse.createSessionRoutes(id);
       checkCancellation();
-      recorder = services.output.create(
-        routes.outputMonitor,
-        `${store.sessionDir}/.speaker.raw`,
-      );
+      recorder = services.output.create(routes.outputMonitor);
       await recorder.start();
       checkCancellation();
       const target = new URL(input.url),
@@ -205,6 +216,7 @@ export class BrowserAudioSession {
         ];
       browser = await services.browser.launch(routes, [...new Set(origins)]);
       checkCancellation();
+      if (input.viewport) await browser.page.setViewportSize(input.viewport);
       const createdSession = new BrowserAudioSession(
         id,
         store,
@@ -299,7 +311,15 @@ export class BrowserAudioSession {
   private ensureRunning() {
     if (this.lifecycle._tag !== "running") throw errors.closed();
   }
-  observe(): Effect.Effect<GenericPageObservation, HarnessError> {
+  get isClosed() {
+    return this.lifecycle._tag !== "running";
+  }
+  private async recoverPageError(error: HarnessError) {
+    if (!this.browser.isUsable()) await this.cancel(error);
+  }
+  observe(
+    options: { includeUnavailable?: boolean | undefined } = {},
+  ): Effect.Effect<GenericPageObservation, HarnessError> {
     return Effect.tryPromise({
       try: async () => {
         this.ensureRunning();
@@ -314,21 +334,9 @@ export class BrowserAudioSession {
               undefined,
               { role: `observation-${operationId}` },
             );
-          const interactiveElements = await page
-            .locator("button, a[href], input, select, textarea, [role]")
-            .evaluateAll((nodes) =>
-              nodes.slice(0, 200).map((el) => ({
-                role: el.getAttribute("role") || el.tagName.toLowerCase(),
-                name:
-                  el.getAttribute("aria-label") ||
-                  (el as HTMLElement).innerText ||
-                  (el as HTMLInputElement).value ||
-                  "",
-                disabled:
-                  (el as HTMLButtonElement).disabled ||
-                  el.getAttribute("aria-disabled") === "true",
-              })),
-            );
+          const interactiveElements = await this.browser.interactiveElements(
+            options.includeUnavailable,
+          );
           const observation = {
             url: this.redactor.redactUrl(page.url()),
             title: await page.title(),
@@ -362,13 +370,29 @@ export class BrowserAudioSession {
           }),
         ),
     }).pipe(
-      Effect.tapError((error) => Effect.promise(() => this.cancel(error))),
+      Effect.tapError((error) =>
+        Effect.promise(() => this.recoverPageError(error)),
+      ),
     );
   }
   act(raw: PageAction): Effect.Effect<ActionReceipt, HarnessError> {
+    return this.pageAction(raw);
+  }
+  private pageAction(
+    raw: PageAction,
+    recordingOperation?: string,
+  ): Effect.Effect<ActionReceipt, HarnessError> {
     return Effect.tryPromise({
       try: async () => {
         this.ensureRunning();
+        if (
+          this.recordingOperation &&
+          this.recordingOperation !== recordingOperation
+        )
+          throw errors.action(
+            "page actions are reserved for microphone recording",
+            { operationId: this.recordingOperation },
+          );
         const operationId = this.nextOperationId(),
           startedAt = new Date().toISOString();
         if (this.actionState._tag === "active")
@@ -405,7 +429,11 @@ export class BrowserAudioSession {
           errors.action("page action failed", { cause: String(cause) }),
         ),
     }).pipe(
-      Effect.tapError((error) => Effect.promise(() => this.cancel(error))),
+      Effect.tapError((error) =>
+        recordingOperation
+          ? Effect.void
+          : Effect.promise(() => this.recoverPageError(error)),
+      ),
     );
   }
   waitForPage(
@@ -435,11 +463,14 @@ export class BrowserAudioSession {
           }),
         ),
     }).pipe(
-      Effect.tapError((error) => Effect.promise(() => this.cancel(error))),
+      Effect.tapError((error) =>
+        Effect.promise(() => this.recoverPageError(error)),
+      ),
     );
   }
   captureNextOutput(
     raw: OutputWaitOptions = {},
+    captureOperationId?: import("../domain.js").OperationId,
   ): Effect.Effect<AudioArtifact, HarnessError> {
     return Effect.tryPromise({
       try: async () => {
@@ -452,14 +483,21 @@ export class BrowserAudioSession {
             maxClipMs: 30_000,
             ...(raw ?? {}),
           } as typeof BlackboxOutputWaitEffectSchema.Type,
-          operationId = this.nextOperationId();
+          operationId = captureOperationId ?? this.nextOperationId();
         if (this.outputState._tag === "active")
           throw errors.output("an output capture wait is already active", {
             operationId: this.outputState.operationId,
           });
         this.outputState = { _tag: "active", operationId };
+        let settleOutput!: () => void;
+        this.outputSettled = new Promise<void>((resolve) => {
+          settleOutput = resolve;
+        });
         try {
-          const region = await this.recorder.capture(options);
+          const region = await this.recorder.capture({
+            ...options,
+            fromNow: raw.fromNow === true,
+          });
           this.emit("output.activityStarted", operationId, {
             offsetMs: region.startMs,
             thresholdDb: region.thresholdDb,
@@ -490,6 +528,7 @@ export class BrowserAudioSession {
             this.outputState.operationId === operationId
           )
             this.outputState = { _tag: "idle" };
+          settleOutput();
         }
       },
       catch: (cause) =>
@@ -497,15 +536,28 @@ export class BrowserAudioSession {
           errors.output("speaker capture failed", { cause: String(cause) }),
         ),
     }).pipe(
-      Effect.tapError((error) => Effect.promise(() => this.cancel(error))),
+      Effect.tapError((error) =>
+        this.lifecycle._tag !== "running" ||
+        error._tag === "NoOutputAudioError" ||
+        error._tag === "AudioClipLimitError" ||
+        (error._tag === "OutputCaptureError" && "operationId" in error.context)
+          ? Effect.void
+          : Effect.promise(() => this.cancel(error)),
+      ),
     );
   }
   playMicrophone(
     raw: MicrophoneInput,
+    loadAudio = () => this.readMicrophoneInput(raw),
+    requestSignal?: AbortSignal,
   ): Effect.Effect<PlaybackReceipt, HarnessError> {
     return Effect.tryPromise({
       try: async () => {
         this.ensureRunning();
+        const signal = requestSignal
+          ? AbortSignal.any([requestSignal, this.workSignal])
+          : this.workSignal;
+        assertNotCancelled(signal);
         const input = {
           prerollMs: 250,
           timeoutMs: 60_000,
@@ -517,25 +569,62 @@ export class BrowserAudioSession {
           throw errors.microphoneBusy("microphone playback is already active", {
             operationId: this.microphoneState.operationId,
           });
+        if (input.recording && this.actionState._tag === "active")
+          throw errors.action("a page action is already active", {
+            operationId: this.actionState.operationId,
+          });
         this.microphoneState = { _tag: "active", operationId };
+        let settleMicrophone!: () => void;
+        this.microphoneSettled = new Promise<void>((resolve) => {
+          settleMicrophone = resolve;
+        });
+        if (input.recording) this.recordingOperation = operationId;
+        let recordingStarted = false;
+        let primaryError: unknown;
+
         try {
-          let bytes: Buffer;
-          if (input.path) bytes = await readFile(resolve(input.path));
-          else {
-            const artifact = this.store.artifacts.find(
-              (a) => a.id === input.artifactId,
-            );
-            if (!artifact)
-              throw errors.invalid("unknown session artifact", {
-                artifactId: input.artifactId,
-              });
-            bytes = await this.store.read(artifact);
-          }
+          const bytes = await loadAudio();
+          this.ensureRunning();
+          assertNotCancelled(signal);
           const normalized = await this.codec.normalize(bytes),
             artifact = await this.store.putAudio(normalized, undefined, {
               role: `microphone-input-${operationId}`,
               operationId,
             });
+          validateMicrophoneDeadline(this.codec.durationMs(normalized), {
+            prerollMs: input.prerollMs!,
+            timeoutMs: input.timeoutMs!,
+          });
+          assertNotCancelled(signal);
+          if (input.recording) {
+            await runBlackboxEffect(
+              this.pageAction(
+                { type: "click", locator: input.recording.start },
+                operationId,
+              ),
+            );
+            recordingStarted = true;
+            const stop = {
+              type: "actionable",
+              locator: input.recording.stop,
+            } as const;
+            const started = performance.now();
+            if (input.recording.ready)
+              await waitForPlayback(
+                this.browser.wait(input.recording.ready, this.defaultTimeout),
+                signal,
+              );
+            await waitForPlayback(
+              this.browser.wait(
+                stop,
+                Math.max(
+                  1,
+                  this.defaultTimeout - (performance.now() - started),
+                ),
+              ),
+              signal,
+            );
+          }
           const played = await this.microphone.play(
             artifact.path,
             artifact.sha256,
@@ -550,7 +639,9 @@ export class BrowserAudioSession {
                   startedAt,
                 }),
               ),
+            signal,
           );
+          assertNotCancelled(signal);
           this.emit(
             "microphone.playbackEnded",
             operationId,
@@ -568,12 +659,34 @@ export class BrowserAudioSession {
             endedAt: played.endedAt,
             durationMs: played.durationMs,
           };
+        } catch (cause) {
+          primaryError = cause;
+          throw cause;
         } finally {
-          if (
-            this.microphoneState._tag === "active" &&
-            this.microphoneState.operationId === operationId
-          )
-            this.microphoneState = { _tag: "idle" };
+          try {
+            if (
+              recordingStarted &&
+              input.recording &&
+              this.lifecycle._tag === "running" &&
+              this.browser.isUsable()
+            ) {
+              await this.stopRecording(
+                input.recording,
+                operationId,
+                primaryError,
+              );
+            }
+          } finally {
+            if (this.recordingOperation === operationId)
+              this.recordingOperation = undefined;
+
+            if (
+              this.microphoneState._tag === "active" &&
+              this.microphoneState.operationId === operationId
+            )
+              this.microphoneState = { _tag: "idle" };
+            settleMicrophone();
+          }
         }
       },
       catch: (cause) =>
@@ -583,48 +696,52 @@ export class BrowserAudioSession {
           }),
         ),
     }).pipe(
-      Effect.tapError((error) => Effect.promise(() => this.cancel(error))),
+      Effect.tapError((error) =>
+        [
+          "InvalidInputError",
+          "MicrophoneBusyError",
+          "SynthesisError",
+          "SessionClosedError",
+          "AudioValidationError",
+          "AudioConversionError",
+          "PageActionError",
+          "PageConditionError",
+          "LocatorNotFoundError",
+          "LocatorAmbiguousError",
+        ].includes(error._tag)
+          ? Effect.promise(() => this.recoverPageError(error))
+          : Effect.promise(() => this.cancel(error)),
+      ),
     );
+  }
+  private async stopRecording(
+    recording: NonNullable<MicrophoneInput["recording"]>,
+    operationId: string,
+    primaryError: unknown,
+  ) {
+    try {
+      if (!primaryError)
+        await new Promise((resolve) =>
+          setTimeout(resolve, recording.postrollMs ?? 500),
+        );
+      await runBlackboxEffect(
+        this.pageAction(
+          { type: "click", locator: recording.stop },
+          operationId,
+        ),
+      );
+    } catch (cause) {
+      if (primaryError) attachSuppressed(primaryError, [cause]);
+      else throw cause;
+    }
   }
   finish(): Effect.Effect<BlackboxReport, HarnessError> {
     return Effect.tryPromise({
       try: async () => {
         this.ensureRunning();
         this.lifecycle = { _tag: "finishing" };
-        try {
-          await this.closeResources();
-          this.emit("session.finished");
-          const report = this.report("finished");
-          await this.store.put(
-            "json",
-            Buffer.from(JSON.stringify(report, null, 2)),
-            "application/json",
-            undefined,
-            { role: "session-report" },
-          );
-          this.lifecycle = { _tag: "finished" };
-          activeResourceFinalizers.delete(this.resourceFinalizer);
-          return report;
-        } catch (cause) {
-          this.emit("session.failed", undefined, {
-            error: cause instanceof Error ? cause.name : "Error",
-            message: this.redactor.redactText(
-              cause instanceof Error ? cause.message : String(cause),
-            ),
-          });
-          this.lifecycle = { _tag: "failed", message: String(cause) };
-          activeResourceFinalizers.delete(this.resourceFinalizer);
-          await this.store
-            .put(
-              "json",
-              Buffer.from(JSON.stringify(this.report("failed"), null, 2)),
-              "application/json",
-              undefined,
-              { role: "failed-report" },
-            )
-            .catch(() => undefined);
-          throw cause;
-        }
+        this.completion = this.finishOnce();
+        return this.completion;
       },
       catch: (cause) =>
         asHarnessError(cause, () =>
@@ -632,10 +749,52 @@ export class BrowserAudioSession {
         ),
     });
   }
+  private async finishOnce(): Promise<BlackboxReport> {
+    try {
+      await this.closeResources();
+      this.emit("session.finished");
+      const report = this.report("finished");
+      await this.store.put(
+        "json",
+        Buffer.from(JSON.stringify(report, null, 2)),
+        "application/json",
+        undefined,
+        { role: "session-report" },
+      );
+      this.lifecycle = { _tag: "finished" };
+      activeResourceFinalizers.delete(this.resourceFinalizer);
+      return report;
+    } catch (cause) {
+      this.emit("session.failed", undefined, {
+        error: cause instanceof Error ? cause.name : "Error",
+        message: this.redactor.redactText(
+          cause instanceof Error ? cause.message : String(cause),
+        ),
+      });
+      this.lifecycle = { _tag: "failed", message: String(cause) };
+      activeResourceFinalizers.delete(this.resourceFinalizer);
+      await this.store
+        .put(
+          "json",
+          Buffer.from(JSON.stringify(this.report("failed"), null, 2)),
+          "application/json",
+          undefined,
+          { role: "failed-report" },
+        )
+        .catch(() => undefined);
+      throw cause;
+    }
+  }
   async cancel(reason: unknown = errors.closed()): Promise<void> {
-    if (this.lifecycle._tag === "finished" || this.lifecycle._tag === "failed")
-      return this.cancellation;
-    this.cancellation ??= this.cancelOnce(reason);
+    if (this.completion)
+      return this.completion.then(
+        () => {},
+        () => {},
+      );
+    if (this.cancellation) return this.cancellation;
+    if (this.isClosed) return;
+    this.lifecycle = { _tag: "failed", message: String(reason) };
+    this.cancellation = this.cancelOnce(reason);
     return this.cancellation;
   }
   private async cancelOnce(reason: unknown): Promise<void> {
@@ -658,7 +817,6 @@ export class BrowserAudioSession {
           }
         : {}),
     });
-    this.lifecycle = { _tag: "failed", message: String(reason) };
     activeResourceFinalizers.delete(this.resourceFinalizer);
     await this.store
       .put(
@@ -669,6 +827,37 @@ export class BrowserAudioSession {
         { role: "failed-report" },
       )
       .catch(() => undefined);
+  }
+  private async readMicrophoneInput(input: MicrophoneInput): Promise<Buffer> {
+    if (input.path) {
+      const handle = await open(
+        resolve(input.path),
+        constants.O_RDONLY | constants.O_NONBLOCK,
+      );
+      try {
+        const stat = await handle.stat();
+        const maxBytes = 24_000_000;
+        if (!stat.isFile() || stat.size > maxBytes)
+          throw errors.invalid(
+            "microphone input must be a regular audio file under 24 MB",
+          );
+        const bytes = Buffer.allocUnsafe(stat.size);
+        const { bytesRead } = await handle.read(bytes, 0, bytes.length, 0);
+        if (bytesRead !== bytes.length)
+          throw errors.invalid("microphone file changed while being read");
+        return bytes;
+      } finally {
+        await handle.close();
+      }
+    }
+    const artifact = this.getArtifact(input.artifactId ?? "");
+    if (artifact.kind !== "audio")
+      throw errors.invalid("microphone input must refer to an audio artifact");
+    return this.store.read(artifact);
+  }
+  private readonly work = new AbortController();
+  get workSignal(): AbortSignal {
+    return this.work.signal;
   }
   getArtifact(id: string): Artifact {
     const a = this.store.artifacts.find((x) => x.id === id);
@@ -694,15 +883,39 @@ export class BrowserAudioSession {
     });
   }
   private async closeResources() {
+    this.work.abort();
     const failures: unknown[] = [];
     await this.microphone.close().catch((error) => failures.push(error));
     await this.browser.close().catch((error) => failures.push(error));
     await this.recorder.close().catch((error) => failures.push(error));
+    await this.outputSettled;
+    await this.microphoneSettled;
+    await this.store.flush();
     await this.routes.release().catch((error) => failures.push(error));
     if (failures.length)
       throw errors.pulse("session teardown failed", {
         failures: failures.map(structuredCause),
       });
+  }
+}
+function assertNotCancelled(signal: AbortSignal) {
+  if (signal.aborted) throw errors.closed("microphone playback was cancelled");
+}
+
+async function waitForPlayback<T>(
+  work: Promise<T>,
+  signal: AbortSignal,
+): Promise<T> {
+  let cancel!: () => void;
+  const cancelled = new Promise<never>((_, reject) => {
+    cancel = () => reject(errors.closed("microphone playback was cancelled"));
+    if (signal.aborted) cancel();
+    else signal.addEventListener("abort", cancel, { once: true });
+  });
+  try {
+    return await Promise.race([work, cancelled]);
+  } finally {
+    signal.removeEventListener("abort", cancel);
   }
 }
 export function redactPageAction(

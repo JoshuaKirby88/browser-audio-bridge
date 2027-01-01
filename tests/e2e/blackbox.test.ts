@@ -119,6 +119,73 @@ describe("live black-box Pulse/Chromium", () => {
     }
   }, 45_000);
 
+  it("coordinates recording and playback without agent-turn silence", async () => {
+    const root = await mkdtemp(join(tmpdir(), "bab-coordinated-recording-"));
+    const fixture = await startSpeakingFixture({ mode: "blackbox" });
+    const dispatcher = new BlackboxSessionDispatcher();
+    try {
+      const source = join(root, "answer.wav");
+      const wav = toneWav([440, 659, 988]);
+      await writeFile(source, wav);
+      const { sessionId } = (await dispatcher.dispatch({
+        method: "start_session",
+        params: { url: fixture.url, artifactRoot: root },
+      })) as { sessionId: string };
+      const receipt = await dispatcher.dispatch({
+        method: "inject_microphone_audio",
+        params: {
+          sessionId,
+          input: {
+            path: source,
+            recording: {
+              start: { by: "role", role: "button", name: "Start recording" },
+              stop: { by: "role", role: "button", name: "Stop recording" },
+            },
+          },
+        },
+      });
+      expect(receipt).toHaveProperty("audio");
+      await dispatcher.dispatch({
+        method: "wait_for_page",
+        params: {
+          sessionId,
+          condition: { type: "textPresent", value: "Prompt 2 ready" },
+        },
+      });
+      const uploaded = await normalizeAudio(
+        fixture.getUploads().get("answer-1")!,
+      );
+      expect(
+        analyzeSignature(uploaded, [440, 659, 988], [554, 784, 880]),
+      ).toMatchObject({ pass: true });
+      const { durationMs } = await import("../../src/audio/wav.js");
+      expect(durationMs(uploaded)).toBeLessThan(durationMs(wav) + 2000);
+      const report = (await dispatcher.dispatch({
+        method: "finish_session",
+        params: { sessionId },
+      })) as { events: { tag: string; timestampMs: number }[] };
+      const start = report.events.find(
+        (e) => e.tag === "page.actionCompleted",
+      )!;
+      const played = report.events.find(
+        (e) => e.tag === "microphone.playbackStarted",
+      )!;
+      const ended = report.events.find(
+        (e) => e.tag === "microphone.playbackEnded",
+      )!;
+      const stop = report.events.find(
+        (e) =>
+          e.tag === "page.actionStarted" && e.timestampMs > ended.timestampMs,
+      )!;
+      expect(played.timestampMs - start.timestampMs).toBeLessThan(2000);
+      expect(stop.timestampMs - ended.timestampMs).toBeLessThan(1000);
+    } finally {
+      await dispatcher.close();
+      await fixture.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  }, 20000);
+
   it("isolates concurrent acoustic input/output and restores defaults", async () => {
     const root = await mkdtemp(join(tmpdir(), "bab-concurrent-"));
     const defaults = await pulseDefaults();
@@ -322,21 +389,14 @@ describe("live black-box Pulse/Chromium", () => {
         type: "click",
         locator: { by: "role", role: "button", name },
       });
-      await call("act_on_page", {
-        sessionId,
-        action: button("Start recording"),
-      });
-      await call("wait_for_page", {
-        sessionId,
-        condition: { type: "textPresent", value: "Recording answer" },
-      });
       await call("speak_into_microphone", {
         sessionId,
         text: "first provider answer",
-      });
-      await call("act_on_page", {
-        sessionId,
-        action: button("Stop recording"),
+        recording: {
+          start: { by: "role", role: "button", name: "Start recording" },
+          stop: { by: "role", role: "button", name: "Stop recording" },
+          ready: { type: "textPresent", value: "Recording answer" },
+        },
       });
       await call("wait_for_page", {
         sessionId,

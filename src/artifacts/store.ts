@@ -7,6 +7,7 @@ import { asId, errors } from "../domain.js";
 export class ArtifactStore {
   readonly sessionDir: string;
   readonly artifacts: Artifact[] = [];
+  private readonly writes = new Set<Promise<Artifact>>();
   constructor(
     readonly root: string,
     readonly sessionId: SessionId,
@@ -27,6 +28,24 @@ export class ArtifactStore {
     }
   }
   async put(
+    kind: Artifact["kind"],
+    bytes: Buffer,
+    mimeType: string,
+    turnId?: TurnId,
+    metadata?: Record<string, unknown>,
+  ): Promise<Artifact> {
+    const write = this.write(kind, bytes, mimeType, turnId, metadata);
+    this.writes.add(write);
+    try {
+      return await write;
+    } finally {
+      this.writes.delete(write);
+    }
+  }
+  async flush(): Promise<void> {
+    await Promise.allSettled(this.writes);
+  }
+  private async write(
     kind: Artifact["kind"],
     bytes: Buffer,
     mimeType: string,

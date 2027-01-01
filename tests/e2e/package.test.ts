@@ -11,7 +11,6 @@ describe("installed black-box package", () => {
   it("runs its default bundled workflow with controlled modules absent", async () => {
     const root = await mkdtemp(join(tmpdir(), "bab-packed-blackbox-"));
     try {
-      await execute("pnpm", ["build"], { cwd: process.cwd() });
       const packed = JSON.parse(
         (
           await execute(
@@ -25,10 +24,21 @@ describe("installed black-box package", () => {
         join(root, "package.json"),
         JSON.stringify({ private: true }),
       );
-      await execute("pnpm", ["add", "--offline", packed.filename], {
-        cwd: root,
-        timeout: 30_000,
-      });
+      await execute(
+        "npm",
+        [
+          "install",
+          "--ignore-scripts",
+          "--no-audit",
+          "--no-fund",
+          "--prefer-offline",
+          packed.filename,
+        ],
+        {
+          cwd: root,
+          timeout: 45_000,
+        },
+      );
       const packageRoot = join(root, "node_modules/browser-audio-bridge");
       await rm(join(packageRoot, "dist/controlled-site"), {
         recursive: true,

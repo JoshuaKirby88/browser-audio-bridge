@@ -77,7 +77,8 @@ export async function preflightBlackboxDependencies(
     throw errors.dependency("Playwright Chromium is unavailable", {
       check: "chromium",
       path: chromiumPath,
-      suggestion: "run `pnpm exec playwright install chromium`",
+      suggestion:
+        "run browser-audio-bridge install-browser and check Chromium sandbox support",
       cause: String(cause),
     });
   }
@@ -99,6 +100,8 @@ const liveDependencyProbes: BlackboxDependencyProbes = {
   launchChromium: () =>
     chromium.launch({
       headless: true,
+      channel: "chromium",
+      chromiumSandbox: process.env.BAB_CHROMIUM_SANDBOX !== "off",
       handleSIGINT: false,
       handleSIGTERM: false,
       handleSIGHUP: false,

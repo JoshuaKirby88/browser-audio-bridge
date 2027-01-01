@@ -38,7 +38,10 @@ import {
   BlackboxOutputEffectSchemas,
 } from "../../src/blackbox/protocol.js";
 import { RenderedOutputRecorder } from "../../src/blackbox/output-capture/capture.js";
-import { scanPcmActivity } from "../../src/blackbox/output-capture/capture.js";
+import {
+  PcmHistory,
+  scanPcmActivity,
+} from "../../src/blackbox/output-capture/capture.js";
 import { terminate } from "../../src/blackbox/process.js";
 import { ArtifactStore } from "../../src/artifacts/store.js";
 import {
@@ -162,6 +165,26 @@ describe("black-box contracts", () => {
       XDG_RUNTIME_DIR: "/custom/runtime",
       PULSE_SERVER: "tcp:example.test",
     });
+  });
+
+  it("keeps the newest PCM across wraparound and rejects expired sample ranges", () => {
+    const history = new PcmHistory(8);
+    history.append(Buffer.from([1, 2, 3, 4, 5, 6]));
+    history.append(Buffer.from([7, 8, 9, 10, 11]));
+    expect(history.start).toBe(3);
+    expect(history.end).toBe(11);
+    expect([...history.read(3, 11)]).toEqual([4, 5, 6, 7, 8, 9, 10, 11]);
+    expect(() => history.read(2, 4)).toThrow("rolling audio history");
+    history.append(Buffer.from([12, 13, 14, 15, 16, 17, 18, 19, 20]));
+    expect([...history.read(12, 20)]).toEqual([13, 14, 15, 16, 17, 18, 19, 20]);
+  });
+  it("accepts fractional duration in playback receipts from decoded speech", () => {
+    const duration = 48_128 / 48;
+    expect(
+      BlackboxOutputEffectSchemas.speak_into_microphone.fields.durationMs.pipe(
+        Schema.decodeUnknownSync,
+      )(duration),
+    ).toEqual(duration);
   });
 
   it("segments 50ms frames across spool chunks with non-overlapping cursors", () => {
@@ -363,8 +386,8 @@ describe("black-box contracts", () => {
         acquired: true,
         override: (base) => ({
           ...base,
-          createRecorder: (source, spool) => {
-            const recorder = base.createRecorder(source, spool);
+          createRecorder: (source) => {
+            const recorder = base.createRecorder(source);
             return {
               start: async () => {
                 throw errors.output("injected parec early exit");
@@ -392,8 +415,8 @@ describe("black-box contracts", () => {
         acquired: true,
         override: (base) => ({
           ...base,
-          createRecorder: (source, spool) => {
-            const recorder = base.createRecorder(source, spool);
+          createRecorder: (source) => {
+            const recorder = base.createRecorder(source);
             return {
               start: () => recorder.start(),
               capture: async () => {
@@ -561,10 +584,7 @@ describe("black-box contracts", () => {
 
   it("reports a missing parec before accepting capture waits", async () => {
     const root = await mkdtemp(join(tmpdir(), "bab-missing-parec-"));
-    const recorder = new RenderedOutputRecorder(
-      "missing.monitor",
-      join(root, "capture.raw"),
-    );
+    const recorder = new RenderedOutputRecorder("missing.monitor");
     const previous = process.env.PATH;
     process.env.PATH = "/definitely-not-installed";
     try {
@@ -642,7 +662,180 @@ describe("black-box contracts", () => {
     ).rejects.toMatchObject({ _tag: "PageActionError", exitCode: 6 });
     unblock();
     await firstOutcome;
+    expect(session.isClosed).toBe(false);
+    await runBlackboxEffect(session.finish());
     await rm(root, { recursive: true, force: true });
+  });
+
+  it("preserves the dispatcher session after a missing locator and allows a retry", async () => {
+    const root = await mkdtemp(join(tmpdir(), "bab-retry-"));
+    let calls = 0;
+    const session = await BrowserAudioSession.start(
+      { url: "http://example.test", artifactRoot: root },
+      fakeRuntime(root, {
+        browser: {
+          act: async () => {
+            if (++calls === 1) throw errors.locatorMissing("missing");
+          },
+        },
+      }),
+    );
+    const dispatcher = new BlackboxSessionDispatcher();
+    (
+      dispatcher as unknown as { sessions: Map<string, BrowserAudioSession> }
+    ).sessions.set(session.id, session);
+    const command = {
+      method: "act_on_page",
+      params: {
+        sessionId: session.id,
+        action: { type: "click", locator: { by: "css", value: "button" } },
+      },
+    };
+    try {
+      await expect(dispatcher.dispatch(command)).rejects.toMatchObject({
+        _tag: "LocatorNotFoundError",
+      });
+      await expect(dispatcher.dispatch(command)).resolves.toHaveProperty(
+        "operationId",
+      );
+      expect(session.isClosed).toBe(false);
+    } finally {
+      await dispatcher.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("cleans up a fatal browser failure", async () => {
+    const root = await mkdtemp(join(tmpdir(), "bab-fatal-browser-"));
+    let releases = 0;
+    const session = await BrowserAudioSession.start(
+      { url: "http://example.test", artifactRoot: root },
+      fakeRuntime(root, {
+        browser: {
+          isUsable: () => false,
+          act: async () => {
+            throw errors.action("browser crashed");
+          },
+        },
+        routes: {
+          release: async () => {
+            releases++;
+          },
+        },
+      }),
+    );
+    try {
+      await expect(
+        runBlackboxEffect(
+          session.act({
+            type: "click",
+            locator: { by: "css", value: "button" },
+          }),
+        ),
+      ).rejects.toMatchObject({ _tag: "PageActionError" });
+      expect(session.isClosed).toBe(true);
+      expect(releases).toBe(1);
+    } finally {
+      await session.cancel();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("starts capture without blocking actions and consumes the result by operation ID", async () => {
+    const root = await mkdtemp(join(tmpdir(), "bab-async-capture-"));
+    let trigger!: () => void;
+    const sound = new Promise<void>((resolve) => {
+      trigger = resolve;
+    });
+    const session = await BrowserAudioSession.start(
+      { url: "http://example.test", artifactRoot: root },
+      fakeRuntime(root, {
+        browser: { act: async () => trigger() },
+        capture: async () => {
+          await sound;
+          return {
+            wav: toneWav([440]),
+            startMs: 0,
+            endMs: 500,
+            durationMs: 500,
+            thresholdDb: -40,
+          };
+        },
+      }),
+    );
+    const dispatcher = new BlackboxSessionDispatcher();
+    (
+      dispatcher as unknown as { sessions: Map<string, BrowserAudioSession> }
+    ).sessions.set(session.id, session);
+    const params = { sessionId: session.id };
+    try {
+      const started = (await dispatcher.dispatch({
+        method: "start_capture",
+        params,
+      })) as { operationId: string };
+      await expect(
+        dispatcher.dispatch({ method: "start_capture", params }),
+      ).rejects.toMatchObject({ _tag: "OutputCaptureError" });
+      await expect(
+        dispatcher.dispatch({
+          method: "await_capture",
+          params: { ...params, operationId: "op-wrong" },
+        }),
+      ).rejects.toThrow();
+      await dispatcher.dispatch({
+        method: "act_on_page",
+        params: {
+          ...params,
+          action: { type: "click", locator: { by: "css", value: "button" } },
+        },
+      });
+      const artifact = await dispatcher.dispatch({
+        method: "await_capture",
+        params: { ...params, ...started },
+      });
+      expect(artifact).toMatchObject({
+        kind: "audio",
+        metadata: { operationId: started.operationId },
+      });
+      await expect(
+        dispatcher.dispatch({
+          method: "await_capture",
+          params: { ...params, ...started },
+        }),
+      ).rejects.toThrow();
+    } finally {
+      await dispatcher.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps a timed-out capture session available for retry", async () => {
+    const root = await mkdtemp(join(tmpdir(), "bab-capture-retry-"));
+    const session = await BrowserAudioSession.start(
+      { url: "http://example.test", artifactRoot: root },
+      fakeRuntime(root, {
+        capture: async () => {
+          throw errors.noOutput("timeout");
+        },
+      }),
+    );
+    try {
+      await expect(
+        runBlackboxEffect(session.captureNextOutput()),
+      ).rejects.toMatchObject({ _tag: "NoOutputAudioError" });
+      expect(session.isClosed).toBe(false);
+      await expect(
+        runBlackboxEffect(
+          session.act({
+            type: "click",
+            locator: { by: "css", value: "button" },
+          }),
+        ),
+      ).resolves.toHaveProperty("operationId");
+    } finally {
+      await session.cancel();
+      await rm(root, { recursive: true, force: true });
+    }
   });
 
   it("persists failed startup evidence and cleans injected browser launch failure", async () => {
@@ -703,6 +896,235 @@ describe("black-box contracts", () => {
     });
     expect(acquired).toBe(false);
     await rm(root, { recursive: true, force: true });
+  });
+
+  it("prepares audio before recording and stops recording after playback failure", async () => {
+    const root = await mkdtemp(join(tmpdir(), "bab-recording-failure-"));
+    const path = join(root, "answer.wav");
+    await writeFile(path, toneWav([440, 659, 988]));
+    const order: string[] = [];
+    const services = fakeRuntime(root, {
+      browser: {
+        act: async (action) => {
+          if (action.type === "click" && action.locator.by === "css")
+            order.push(action.locator.value);
+        },
+      },
+      play: async () => {
+        order.push("play");
+        throw errors.microphonePlayback("injected failure");
+      },
+    });
+    const session = await BrowserAudioSession.start(
+      { url: "http://example.test", artifactRoot: root },
+      {
+        ...services,
+        codec: {
+          ...services.codec,
+          normalize: async (bytes) => {
+            order.push("prepare");
+            return normalizeAudio(bytes);
+          },
+        },
+      },
+    );
+    try {
+      await expect(
+        runBlackboxEffect(
+          session.playMicrophone({
+            path,
+            recording: {
+              start: { by: "css", value: "start" },
+              stop: { by: "css", value: "stop" },
+            },
+          }),
+        ),
+      ).rejects.toMatchObject({ _tag: "MicrophonePlaybackError" });
+      expect(order).toEqual(["prepare", "start", "play", "stop"]);
+    } finally {
+      await session.cancel();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("stops after a recording readiness timeout and preserves the session", async () => {
+    const root = await mkdtemp(join(tmpdir(), "bab-recording-ready-"));
+    const path = join(root, "answer.wav");
+    await writeFile(path, toneWav([440, 659, 988]));
+    const clicked: string[] = [];
+    const session = await BrowserAudioSession.start(
+      { url: "http://example.test", artifactRoot: root },
+      fakeRuntime(root, {
+        browser: {
+          act: async (action) => {
+            if (action.type === "click" && action.locator.by === "css")
+              clicked.push(action.locator.value);
+          },
+          wait: async () => {
+            throw errors.condition("not recording");
+          },
+        },
+        play: async () => {
+          throw new Error("must not play before ready");
+        },
+      }),
+    );
+    try {
+      await expect(
+        runBlackboxEffect(
+          session.playMicrophone({
+            path,
+            recording: {
+              start: { by: "css", value: "start" },
+              stop: { by: "css", value: "stop" },
+            },
+          }),
+        ),
+      ).rejects.toMatchObject({ _tag: "PageConditionError" });
+      expect(clicked).toEqual(["start", "stop"]);
+      expect(session.isClosed).toBe(false);
+      await expect(
+        runBlackboxEffect(
+          session.act({
+            type: "click",
+            locator: { by: "css", value: "retry" },
+          }),
+        ),
+      ).resolves.toHaveProperty("operationId");
+    } finally {
+      await session.cancel();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("releases the session when Chromium crashes during a recording action", async () => {
+    const root = await mkdtemp(join(tmpdir(), "bab-recording-crash-"));
+    let usable = true;
+    let released = 0;
+    const session = await BrowserAudioSession.start(
+      { url: "http://example.test", artifactRoot: root },
+      fakeRuntime(root, {
+        routes: {
+          release: async () => {
+            released++;
+          },
+        },
+        browser: {
+          isUsable: () => usable,
+          act: async () => {
+            usable = false;
+            throw errors.action("browser crashed while starting the recorder");
+          },
+        },
+      }),
+    );
+    try {
+      await expect(
+        runBlackboxEffect(
+          session.playMicrophone(
+            {
+              recording: {
+                start: { by: "css", value: "#record" },
+                stop: { by: "css", value: "#stop" },
+              },
+            },
+            async () => toneWav([440, 554, 659]),
+          ),
+        ),
+      ).rejects.toMatchObject({ _tag: "PageActionError" });
+      expect(released).toBe(1);
+    } finally {
+      await session.cancel();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("stops an opened recording without playback when the client cancels while waiting for readiness", async () => {
+    const root = await mkdtemp(join(tmpdir(), "bab-recording-cancel-"));
+    const abort = new AbortController();
+    const clicked: string[] = [];
+    let waiting!: () => void;
+    const startedWait = new Promise<void>((resolve) => {
+      waiting = resolve;
+    });
+    const session = await BrowserAudioSession.start(
+      { url: "http://example.test", artifactRoot: root },
+      fakeRuntime(root, {
+        browser: {
+          act: async (action) => {
+            if (action.type === "click" && action.locator.by === "css")
+              clicked.push(action.locator.value);
+          },
+          wait: () => {
+            waiting();
+            return new Promise<void>(() => {});
+          },
+        },
+        play: async () => {
+          throw new Error("cancelled request must not play");
+        },
+      }),
+    );
+    try {
+      const pending = expect(
+        runBlackboxEffect(
+          session.playMicrophone(
+            {
+              recording: {
+                start: { by: "css", value: "#record" },
+                stop: { by: "css", value: "#stop" },
+              },
+            },
+            async () => toneWav([440, 554, 659]),
+            abort.signal,
+          ),
+        ),
+      ).rejects.toMatchObject({ _tag: "SessionClosedError" });
+      await startedWait;
+      abort.abort();
+      await pending;
+      expect(clicked).toEqual(["#record", "#stop"]);
+      expect(session.isClosed).toBe(false);
+    } finally {
+      await session.cancel();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects impossible playback deadlines before starting the site's recording", async () => {
+    const root = await mkdtemp(join(tmpdir(), "bab-recording-deadline-"));
+    const path = join(root, "answer.wav");
+    await writeFile(path, toneWav([440, 659, 988]));
+    let clicks = 0;
+    const session = await BrowserAudioSession.start(
+      { url: "http://example.test", artifactRoot: root },
+      fakeRuntime(root, {
+        browser: {
+          act: async () => {
+            clicks++;
+          },
+        },
+      }),
+    );
+    try {
+      await expect(
+        runBlackboxEffect(
+          session.playMicrophone({
+            path,
+            timeoutMs: 1000,
+            recording: {
+              start: { by: "css", value: "start" },
+              stop: { by: "css", value: "stop" },
+            },
+          }),
+        ),
+      ).rejects.toMatchObject({ _tag: "InvalidInputError" });
+      expect(clicks).toBe(0);
+      expect(session.isClosed).toBe(false);
+    } finally {
+      await session.cancel();
+      await rm(root, { recursive: true, force: true });
+    }
   });
 
   it("maps injected capture and playback failures and serially cancels", async () => {
@@ -818,9 +1240,17 @@ function fakeRuntime(
   root: string,
   overrides: {
     launch?: () => Promise<never>;
-    browser?: { act?: () => Promise<void> };
+    browser?: {
+      act?: (
+        action: import("../../src/blackbox/types.js").PageAction,
+      ) => Promise<void>;
+      wait?: () => Promise<void>;
+      isUsable?: () => boolean;
+    };
     routes?: { release?: () => Promise<void> };
-    capture?: () => Promise<never>;
+    capture?: () => Promise<
+      import("../../src/blackbox/output-capture/capture.js").CapturedRegion
+    >;
     play?: () => Promise<never>;
   } = {},
 ): BlackboxRuntimeServices {
@@ -837,8 +1267,9 @@ function fakeRuntime(
     page: { goto: async () => undefined },
     diagnostics: { console: [], pageErrors: [], networkFailures: [] },
     setDiagnosticSink: () => undefined,
+    isUsable: overrides.browser?.isUsable ?? (() => true),
     act: overrides.browser?.act ?? (async () => undefined),
-    wait: async () => undefined,
+    wait: overrides.browser?.wait ?? (async () => undefined),
     close: async () => undefined,
   };
   return {

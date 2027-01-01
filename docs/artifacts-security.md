@@ -1,14 +1,16 @@
 # Artifacts, reports, security, and retention
 
-Each black-box run creates `<artifact-root>/<session-id>` with mode `0700`. Files are written through same-directory exclusive temporary files, synced, content-addressed with SHA-256, linked atomically, and set to `0600`. Existing content is never overwritten. The continuous speaker spool is private raw PCM and is removed after the owned recorder exits.
+Each black-box run creates `<artifact-root>/<session-id>` with mode `0700`. Files are written through same-directory exclusive temporary files, synced, content-addressed with SHA-256, linked atomically, and set to `0600`. Existing content is never overwritten. The recorder keeps up to 130 seconds of recent PCM in memory. Only requested clips are saved.
 
 Reports contain harness-generated operation IDs, strictly ordered monotonic events, artifact references and hashes, redacted browser diagnostics, accessible observations, rendered-output offsets, and complete microphone subprocess exit evidence. They do not embed audio, request bodies, credentials, or unsupported claims about questions, answers, uploads, or correctness. The target's POST bodies remain outside the harness; the fixture's in-memory upload map exists only as an E2E oracle and is never browser-readable.
 
 A successful report is an immutable evidence manifest. The exact JSON snapshot returned by `finish_session` is persisted as the `session-report` artifact; parsing the file yields the same value the caller received. The manifest intentionally excludes its own report artifact because embedding its own checksum would be self-referential. The artifact store records and checksums the report file after sealing that snapshot.
 
+The Chromium sandbox is enabled by default. The server grants microphone permission to the requested origins. Hosted provider keys are filtered out of Chromium and Pulse client environments. Use an isolated browser session and treat page text, screenshots, transcripts, and audio artifacts as potentially sensitive test data.
+
 At the trust boundary, URL credentials are removed and sensitive query values are replaced with `[REDACTED]`. Console/page/network messages redact common token, API key, password, and session assignments. Filled values are never placed in events, and navigate URLs are redacted before persistence. Avoid placing secrets in visible page text or user-chosen local filenames.
 
-Each session owns two random-name Pulse null sinks, their exact numeric module IDs, Chromium, one `parec` output recorder, and at most one `paplay` microphone child. Only Chromium receives the route environment. Shutdown terminates and drains microphone playback, closes Chromium, terminates and drains capture, removes the spool, unloads only owned module IDs in reverse order, and verifies unchanged Pulse defaults. The same sequence runs on failure, timeout, disconnect, `SIGINT`, and `SIGTERM`; cleanup errors are recorded as structured suppressed causes without replacing the initiating failure.
+Each session owns two random-name Pulse null sinks, their exact numeric module IDs, Chromium, one `parec` output recorder, and at most one `paplay` microphone child. Only Chromium receives the route environment. Shutdown terminates and drains microphone playback, closes Chromium, terminates and drains capture, unloads only owned module IDs in reverse order, and verifies unchanged Pulse defaults. The same sequence runs on fatal resource failure, explicit cleanup, disconnect, `SIGINT`, and `SIGTERM`; cleanup errors are recorded as structured suppressed causes without replacing the initiating failure.
 
 Cleanup is deliberately narrow:
 
@@ -30,3 +32,5 @@ Troubleshooting:
 - Autoplay: the owned browser enables headless autoplay; some targets may still require an ordinary user gesture through `act_on_page`.
 
 The cooperative synthetic-stream implementation is legacy compatibility only and is documented separately in `controlled-site-v1.md`.
+
+Recoverable page action errors, locator errors, page wait timeouts, and no-output capture timeouts preserve the browser and authentication state. Call `finish_session` when done, including after abandoning a retry. Batch scenarios still close their session when a step fails.

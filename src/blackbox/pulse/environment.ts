@@ -13,8 +13,15 @@ export function pulseClientEnvironment(
     (typeof process.getuid === "function"
       ? `/run/user/${process.getuid()}`
       : undefined);
+  const environment = Object.fromEntries(
+    Object.entries(base).filter(([name]) =>
+      /^(?:PATH|HOME|USER|LOGNAME|LANG|LANGUAGE|LC_.+|TMPDIR|TZ|XDG_.+|PULSE_.+|PLAYWRIGHT_BROWSERS_PATH|DBUS_SESSION_BUS_ADDRESS|SSL_CERT_FILE|SSL_CERT_DIR)$/.test(
+        name,
+      ),
+    ),
+  );
   return {
-    ...base,
+    ...environment,
     ...(runtimeDirectory ? { XDG_RUNTIME_DIR: runtimeDirectory } : {}),
   };
 }

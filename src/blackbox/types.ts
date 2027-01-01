@@ -12,10 +12,7 @@ import {
 
 const nonEmpty = Schema.String.pipe(Schema.trimmed(), Schema.minLength(1));
 const boundedInteger = (minimum: number, maximum: number) =>
-  Schema.Number.pipe(
-    Schema.int(),
-    Schema.filter((value) => value >= minimum && value <= maximum),
-  );
+  Schema.Number.pipe(Schema.int(), Schema.between(minimum, maximum));
 export const TimeoutMs = boundedInteger(1, 120_000).pipe(
   Schema.brand("BlackboxTimeoutMs"),
 );
@@ -37,6 +34,11 @@ export const BlackboxPageLocatorEffectSchema = Schema.Union(
   ),
 );
 export type PageLocator = typeof BlackboxPageLocatorEffectSchema.Encoded;
+
+export const BlackboxViewportEffectSchema = Schema.Struct({
+  width: boundedInteger(1, 7680),
+  height: boundedInteger(1, 4320),
+});
 
 export const BlackboxPageActionEffectSchema = Schema.Union(
   Schema.Struct({
@@ -67,13 +69,30 @@ export const BlackboxPageActionEffectSchema = Schema.Union(
     locator: BlackboxPageLocatorEffectSchema,
   }),
   Schema.Struct({ type: Schema.Literal("navigate"), url: HttpUrl }),
+  Schema.Struct({
+    type: Schema.Literal("setViewport"),
+    viewport: BlackboxViewportEffectSchema,
+  }),
+  Schema.Struct({
+    type: Schema.Literal("scroll"),
+    deltaX: Schema.Number.pipe(Schema.finite()),
+    deltaY: Schema.Number.pipe(Schema.finite()),
+    locator: Schema.optional(BlackboxPageLocatorEffectSchema),
+  }),
 );
 export type PageAction = typeof BlackboxPageActionEffectSchema.Encoded;
 
 export const BlackboxPageConditionEffectSchema = Schema.Union(
   Schema.Struct({ type: Schema.Literal("url"), value: nonEmpty }),
   Schema.Struct({
-    type: Schema.Literal("visible", "hidden", "enabled", "disabled"),
+    type: Schema.Literal(
+      "visible",
+      "hidden",
+      "enabled",
+      "disabled",
+      "visibleInViewport",
+      "actionable",
+    ),
     locator: BlackboxPageLocatorEffectSchema,
   }),
   Schema.Struct({
@@ -89,6 +108,7 @@ export const BlackboxStartSessionEffectSchema = Schema.Struct({
   artifactRoot: AbsolutePath,
   timeoutMs: Schema.optional(TimeoutMs),
   additionalMicrophoneOrigins: Schema.optional(Schema.Array(HttpUrl)),
+  viewport: Schema.optional(BlackboxViewportEffectSchema),
 });
 export type StartSessionOptions =
   typeof BlackboxStartSessionEffectSchema.Encoded;
@@ -106,13 +126,23 @@ export const BlackboxOutputWaitEffectSchema = Schema.Struct({
 });
 export const BlackboxOutputWaitInputEffectSchema = Schema.partial(
   BlackboxOutputWaitEffectSchema,
+).pipe(
+  Schema.extend(Schema.Struct({ fromNow: Schema.optional(Schema.Boolean) })),
 );
 export type OutputWaitOptions =
   typeof BlackboxOutputWaitInputEffectSchema.Encoded;
 
+export const BlackboxRecordingEffectSchema = Schema.Struct({
+  start: BlackboxPageLocatorEffectSchema,
+  stop: BlackboxPageLocatorEffectSchema,
+  ready: Schema.optional(BlackboxPageConditionEffectSchema),
+  postrollMs: Schema.optional(boundedInteger(0, 2000)),
+});
+
 export const BlackboxMicrophoneInputEffectSchema = Schema.Struct({
   path: Schema.optional(AbsolutePath),
   artifactId: Schema.optional(ArtifactId),
+  recording: Schema.optional(BlackboxRecordingEffectSchema),
   prerollMs: Schema.optional(PrerollMs),
   timeoutMs: Schema.optional(TimeoutMs),
 }).pipe(
@@ -249,7 +279,12 @@ export const BlackboxObservationEffectSchema = Schema.Struct({
     Schema.Struct({
       role: Schema.String,
       name: Schema.String,
+      locator: Schema.optional(BlackboxPageLocatorEffectSchema),
       disabled: Schema.Boolean,
+      present: Schema.Boolean,
+      visibleInViewport: Schema.Boolean,
+      enabled: Schema.Boolean,
+      actionable: Schema.Boolean,
     }),
   ),
   screenshot: ArtifactSchema,
@@ -265,13 +300,11 @@ export const BlackboxPlaybackReceiptEffectSchema = Schema.Struct({
   audio: AudioArtifactSchema,
   startedAt: isoTimestamp,
   endedAt: isoTimestamp,
-  durationMs: ClipDurationMs,
+  durationMs: Schema.Number.pipe(Schema.between(0.001, 120_000)),
 });
 export const BlackboxTranscriptEffectSchema = Schema.Struct({
   text: Schema.String,
-  confidence: Schema.Number.pipe(
-    Schema.filter((value) => value >= 0 && value <= 1),
-  ),
+  confidence: Schema.optional(Schema.Number.pipe(Schema.between(0, 1))),
   sourceSha256: Sha256,
 });
 export const BlackboxSessionStartedEffectSchema = Schema.Struct({

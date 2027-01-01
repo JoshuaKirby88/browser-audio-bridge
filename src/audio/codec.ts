@@ -30,8 +30,10 @@ export async function normalizeAudio(
   input: Buffer,
   timeoutMs = 15_000,
   runner: AudioProcessRunner = runAudioProcess,
+  inputFormat?: "mp3",
 ): Promise<Buffer> {
   try {
+    if (inputFormat) throw new Error("decode the declared input format");
     parseCanonicalWav(input);
     return input;
   } catch {
@@ -49,6 +51,9 @@ export async function normalizeAudio(
         "-loglevel",
         "error",
         "-y",
+        ...(inputFormat ? ["-f", inputFormat] : []),
+        "-protocol_whitelist",
+        "file",
         "-i",
         source,
         "-ac",

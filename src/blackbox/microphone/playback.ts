@@ -1,5 +1,6 @@
 import { Context, Layer } from "effect";
 import { spawn, type ChildProcess } from "node:child_process";
+import { setTimeout as delay } from "node:timers/promises";
 import { errors } from "../../domain.js";
 import { terminate, type ProcessEvidence } from "../process.js";
 import { pulseClientEnvironment } from "../pulse/environment.js";
@@ -18,6 +19,31 @@ export function paplayArguments(sink: string, wavPath: string): string[] {
   return [`--device=${sink}`, "--latency-msec=50", wavPath];
 }
 
+export function validateMicrophoneDeadline(
+  durationMs: number,
+  options: { prerollMs: number; timeoutMs: number },
+) {
+  if (
+    !Number.isFinite(durationMs) ||
+    durationMs <= 0 ||
+    durationMs > MAX_MICROPHONE_CLIP_MS ||
+    durationMs + options.prerollMs + PLAYBACK_CLEANUP_BUDGET_MS >
+      options.timeoutMs
+  ) {
+    throw errors.invalid(
+      "microphone clip cannot complete within its deadline",
+      {
+        clipDurationMs: durationMs,
+        prerollMs: options.prerollMs,
+        timeoutMs: options.timeoutMs,
+        maxClipDurationMs: MAX_MICROPHONE_CLIP_MS,
+        cleanupBudgetMs: PLAYBACK_CLEANUP_BUDGET_MS,
+        suggestion: "supply a shorter clip or a larger timeout",
+      },
+    );
+  }
+}
+
 export class SessionMicrophonePlayback {
   private active: ChildProcess | undefined;
   private busy = false;
@@ -31,37 +57,23 @@ export class SessionMicrophonePlayback {
     durationMs: number,
     options: { prerollMs: number; timeoutMs: number },
     onStarted: (startedAt: string) => void,
+    signal?: AbortSignal,
   ): Promise<PlaybackEvidence> {
     if (this.busy)
       throw errors.microphoneBusy("microphone playback is already active");
+    validateMicrophoneDeadline(durationMs, options);
     this.busy = true;
-    if (
-      !Number.isFinite(durationMs) ||
-      durationMs <= 0 ||
-      durationMs > MAX_MICROPHONE_CLIP_MS ||
-      durationMs + options.prerollMs + PLAYBACK_CLEANUP_BUDGET_MS >
-        options.timeoutMs
-    ) {
-      this.busy = false;
-      throw errors.invalid(
-        "microphone clip cannot complete within its deadline",
-        {
-          clipDurationMs: durationMs,
-          prerollMs: options.prerollMs,
-          timeoutMs: options.timeoutMs,
-          maxClipDurationMs: MAX_MICROPHONE_CLIP_MS,
-          cleanupBudgetMs: PLAYBACK_CLEANUP_BUDGET_MS,
-          suggestion: "supply a shorter clip or a larger timeout",
-        },
-      );
-    }
     const deadline = Date.now() + options.timeoutMs;
     this.settled = new Promise((resolve) => {
       this.markSettled = resolve;
     });
     try {
-      await new Promise((resolve) => setTimeout(resolve, options.prerollMs));
-      if (this.cancelled)
+      try {
+        await delay(options.prerollMs, undefined, { signal });
+      } catch (error) {
+        if (!signal?.aborted) throw error;
+      }
+      if (this.cancelled || signal?.aborted)
         throw errors.closed("microphone playback was cancelled");
       const args = paplayArguments(this.sink, canonicalWavPath),
         startedAt = new Date().toISOString();
@@ -74,6 +86,10 @@ export class SessionMicrophonePlayback {
       onStarted(startedAt);
       const stderr: Buffer[] = [];
       child.stderr?.on("data", (chunk) => stderr.push(Buffer.from(chunk)));
+      const abort = () => {
+        void terminate(child).catch(() => {});
+      };
+      signal?.addEventListener("abort", abort, { once: true });
       try {
         const result = await new Promise<{
           code: number | null;
@@ -119,6 +135,8 @@ export class SessionMicrophonePlayback {
             else resolve({ code, signal });
           });
         });
+        if (signal?.aborted)
+          throw errors.closed("microphone playback was cancelled");
         const endedAt = new Date().toISOString();
         const process: ProcessEvidence = {
           command: "paplay",
@@ -143,6 +161,7 @@ export class SessionMicrophonePlayback {
           process,
         };
       } finally {
+        signal?.removeEventListener("abort", abort);
         if (this.active === child) this.active = undefined;
       }
     } finally {

@@ -309,7 +309,7 @@ describe("live black-box Pulse/Chromium", () => {
       ]);
       expect(
         new Set([...ra.routes.moduleIds, ...rb.routes.moduleIds]).size,
-      ).toBe(4);
+      ).toBe(6);
       await Promise.all([fixtureA.close(), fixtureB.close()]);
       await rm(root, { recursive: true, force: true });
     }
@@ -323,7 +323,7 @@ describe("live black-box Pulse/Chromium", () => {
     await writeFile(answer, toneWav([554, 784, 880]), { mode: 0o600 });
     const transport = new StdioClientTransport({
       command: process.execPath,
-      args: [resolve("dist/cli.js"), "mcp", "--stdio", "--offline-providers"],
+      args: [resolve("dist/cli.js"), "mcp", "--stdio"],
       cwd: process.cwd(),
       stderr: "pipe",
     });
@@ -377,25 +377,26 @@ describe("live black-box Pulse/Chromium", () => {
           locator: { by: "role", role: "button", name: "Replay prompt" },
         },
       });
-      const question = await call("capture_site_audio", {
+      const { operationId } = await call("start_capture", {
         sessionId,
         options: { timeoutMs: 10_000 },
       });
-      await call("transcribe_audio", {
-        sessionId,
-        artifactId: question.id,
-      });
+      await call("await_capture", { sessionId, operationId });
+      const firstAnswer = join(root, "first-answer.wav");
+      await writeFile(firstAnswer, toneWav([440, 659, 988]));
       const button = (name: string) => ({
         type: "click",
         locator: { by: "role", role: "button", name },
       });
-      await call("speak_into_microphone", {
+      await call("inject_microphone_audio", {
         sessionId,
-        text: "first provider answer",
-        recording: {
-          start: { by: "role", role: "button", name: "Start recording" },
-          stop: { by: "role", role: "button", name: "Stop recording" },
-          ready: { type: "textPresent", value: "Recording answer" },
+        input: {
+          path: firstAnswer,
+          recording: {
+            start: { by: "role", role: "button", name: "Start recording" },
+            stop: { by: "role", role: "button", name: "Stop recording" },
+            ready: { type: "textPresent", value: "Recording answer" },
+          },
         },
       });
       await call("wait_for_page", {
@@ -432,8 +433,8 @@ describe("live black-box Pulse/Chromium", () => {
           "wait_for_page",
           "capture_site_audio",
           "inject_microphone_audio",
-          "speak_into_microphone",
-          "transcribe_audio",
+          "start_capture",
+          "await_capture",
           "finish_session",
         ].sort(),
       );
@@ -672,32 +673,48 @@ async function signalAdversary(
   child.stderr!.resume();
   try {
     const deadline = Date.now() + 20_000;
+    let routePrefix: string | undefined;
     let ready = false;
-    while (Date.now() < deadline) {
-      if (phase === "startup") {
-        ready = (await readdir(artifacts).catch(() => [])).some((entry) =>
-          entry.startsWith("session-"),
-        );
-      } else {
-        ready = await run("pgrep", ["-f", "paplay --device=bab_mic_"])
-          .then(() => true)
-          .catch(() => false);
+    const exited = new Promise<{
+      code: number | null;
+      signal: NodeJS.Signals | null;
+    }>((resolveExit) =>
+      child.once("exit", (code, signal) => resolveExit({ code, signal })),
+    );
+    while (
+      Date.now() < deadline &&
+      child.exitCode === null &&
+      child.signalCode === null
+    ) {
+      const session = (await readdir(artifacts).catch(() => [])).find((entry) =>
+        entry.startsWith("session-"),
+      );
+      if (session) {
+        routePrefix = session.replace(/[^a-zA-Z0-9_]/g, "_").slice(0, 24);
+        ready =
+          phase === "startup" ||
+          (await run("pgrep", [
+            "-f",
+            `paplay --device=bab_mic_${routePrefix}_`,
+          ]).then(
+            () => true,
+            () => false,
+          ));
       }
       if (ready) break;
       await new Promise((resolveDelay) => setTimeout(resolveDelay, 25));
     }
     expect(ready).toBe(true);
     child.kill(signal);
-    const code = await new Promise<number | null>((resolveExit) =>
-      child.once("exit", resolveExit),
-    );
-    expect(code).toBe(expectedCode);
+    await expect(exited).resolves.toEqual({ code: expectedCode, signal: null });
     expect(await pulseDefaults()).toEqual(defaults);
     const modules = (await run("pactl", ["list", "short", "modules"])).stdout;
-    expect(modules).not.toContain("bab_out_");
-    expect(modules).not.toContain("bab_mic_");
+    expect(modules).not.toContain(routePrefix);
     await expect(
-      run("pgrep", ["-f", "(parec|paplay).*--device=bab_"]),
+      run("pgrep", [
+        "-f",
+        `(parec|paplay).*--device=bab_(out|mic)_${routePrefix}_`,
+      ]),
     ).rejects.toBeDefined();
     const leftovers = await recursiveFiles(artifacts);
     expect(

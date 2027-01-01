@@ -27,7 +27,7 @@ browser-audio-bridge session --stdio
 {"id":"6","method":"finish","params":{"sessionId":"session-..."}}
 ```
 
-One JSON result is emitted per line and diagnostics stay on stderr. Audio tools return session artifact IDs and local WAV paths. Hosted transcription uploads the chosen WAV directly to the configured speech provider.
+One JSON result is emitted per line and diagnostics stay on stderr. Audio tools return session artifact IDs and local WAV paths.
 Microphone playback invokes `paplay --device=<private sink> --latency-msec=50 <canonical WAV path>` and waits for its complete subprocess exit evidence; it never streams raw PCM on stdin.
 The caller's `timeoutMs` is a hard upper bound for preroll, real-time clip playback, and process cleanup together. Inputs are rejected before `paplay` starts when their decoded WAV duration cannot fit that deadline (or exceeds the 120-second clip cap), so increasing the timeout or shortening the file is explicit rather than silently overrunning an agent call.
 
@@ -37,11 +37,9 @@ See the [installation guide](install.md) for a Codex or generic stdio client con
 
 1. Open the site using `start_session`. Save the returned session ID.
 2. Call `observe_page` to select accessible controls, then use `act_on_page` to click or type.
-3. To listen to audio after a click, call `start_capture` with `options.fromNow: true`, use the site's play control, then call `await_capture`. Use the returned `id` in `transcribe_audio` or inspect the WAV at `path`.
-4. Use `speak_into_microphone` for a text reply or `inject_microphone_audio` for an existing WAV. If the site needs recording to start and stop, provide the two button locators in `recording`.
+3. To listen to audio after a click, call `start_capture` with `options.fromNow: true`, use the site's play control, then call `await_capture`. The result includes a local WAV `path` and a session artifact `id`.
+4. Use `inject_microphone_audio` with a local WAV path or an existing audio artifact ID. If the site needs recording to start and stop, provide the two button locators in `recording`.
 5. Confirm that the page reached its saved or submitted state with `wait_for_page`. Call `finish_session` to get the evidence report and release the browser and audio routes.
-
-The optional `--offline-providers` flag installs deterministic test adapters. They synthesize tones and return fixture labels, so they are only useful for testing the transport.
 
 All waits are bounded. Locator ambiguity and absence are explicit errors. Failed Pulse preflight never falls back to fake media, Web Audio injection, HTTP audio capture, or controlled mode.
 
@@ -79,7 +77,7 @@ The recorder keeps a bounded rolling buffer from session startup. Capture normal
 
 ## Keep agent delays out of recorded answers
 
-The target's recorder captures elapsed time, including silence while the agent thinks, synthesizes speech, or makes other tool calls. Separate Start, injection, and Stop calls can therefore turn a short answer into a recording with long silent edges.
+The target's recorder captures elapsed time, including silence while the agent thinks or makes other tool calls. Separate Start, injection, and Stop calls can therefore turn a short answer into a recording with long silent edges.
 
 Pass `input.recording` to `inject_microphone_audio` to coordinate the entire sequence in one call:
 
@@ -103,4 +101,4 @@ The bridge reads, normalizes, saves, and checks the WAV's playback deadline befo
 
 Use this option while the site is ready to begin a new recording. Do not manually click Start first. Page actions are reserved during this operation. If readiness or playback fails after Start succeeds, the bridge attempts Stop before returning the error; a Stop failure is reported rather than treated as a successful submission. Playback timeouts retain their existing meaning; readiness and the Start/Stop actions use the session's page timeout, and postroll is additional.
 
-`speak_into_microphone` accepts the same `recording` object beside `text`. Speech synthesis completes before Start is clicked. After either tool returns, observe or wait for the site's saved/submitted state to verify completion.
+After playback, observe or wait for the site’s saved or submitted state to verify completion.

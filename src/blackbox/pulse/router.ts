@@ -109,48 +109,52 @@ async function acquireSessionRoutes(
       suggestion: "run on Linux with PulseAudio or pipewire-pulse",
     });
   const defaults = await pulseDefaults(command);
-  const outputSink = pulseName(sessionId, "out"),
-    microphoneSink = pulseName(sessionId, "mic");
+  const outputSink = pulseName(sessionId, "out");
+  const microphoneSink = pulseName(sessionId, "mic");
+  const microphoneSource = pulseName(sessionId, "input");
   const ids: number[] = [];
-  const load = async (name: string) => {
-    const value = Number(
-      await command([
-        "load-module",
+
+  async function load(module: string, ...args: string[]) {
+    const result = (await command(["load-module", module, ...args])).trim();
+    const id = Number(result);
+    if (!/^\d+$/.test(result) || !Number.isSafeInteger(id))
+      throw errors.pulse("Pulse returned an invalid module ID", { module });
+    ids.push(id);
+  }
+  try {
+    for (const name of [outputSink, microphoneSink])
+      await load(
         "module-null-sink",
         `sink_name=${name}`,
         "rate=48000",
         "channels=1",
         `sink_properties=device.description=${name}`,
-      ]),
+      );
+
+    // Chromium ignores sink monitors in microphone discovery. Publish the
+    // microphone monitor as an ordinary virtual source, even on headless hosts.
+    await load(
+      "module-remap-source",
+      `master=${microphoneSink}.monitor`,
+      `source_name=${microphoneSource}`,
+      "rate=48000",
+      "channels=1",
+      "remix=no",
+      `source_properties=device.description=${microphoneSource}`,
     );
-    if (!Number.isInteger(value))
-      throw errors.pulse("Pulse returned an invalid module ID", { name });
-    ids.push(value);
-    return value;
-  };
-  try {
-    await load(outputSink);
-    await load(microphoneSink);
-    const sinks = await command(["list", "short", "sinks"]);
-    const sources = await command(["list", "short", "sources"]);
-    for (const name of [outputSink, microphoneSink]) {
-      if (
-        !new RegExp(
-          `\\t${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\t`,
-        ).test(sinks)
-      )
-        throw errors.pulse("created Pulse sink could not be resolved", {
-          name,
-        });
-      const monitor = `${name}.monitor`;
-      if (
-        !new RegExp(
-          `\\t${monitor.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\t`,
-        ).test(sources)
-      )
-        throw errors.pulse("created Pulse monitor could not be resolved", {
-          name: monitor,
-        });
+    for (const [kind, required] of [
+      ["sinks", [outputSink, microphoneSink]],
+      ["sources", [`${outputSink}.monitor`, microphoneSource]],
+    ] as const) {
+      const names = (await command(["list", "short", kind]))
+        .split("\n")
+        .map((entry) => entry.split("\t")[1]);
+      for (const name of required)
+        if (!names.includes(name))
+          throw errors.pulse("created Pulse device could not be resolved", {
+            kind,
+            name,
+          });
     }
   } catch (cause) {
     const suppressed: Record<string, unknown>[] = [];
@@ -222,7 +226,7 @@ async function acquireSessionRoutes(
     outputSink,
     outputMonitor: `${outputSink}.monitor`,
     microphoneSink,
-    microphoneSource: `${microphoneSink}.monitor`,
+    microphoneSource,
     moduleIds: ids,
     defaults,
     release,

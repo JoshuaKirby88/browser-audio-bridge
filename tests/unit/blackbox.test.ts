@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { Effect, Schema } from "effect";
+import { Schema } from "effect";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
@@ -178,10 +178,10 @@ describe("black-box contracts", () => {
     history.append(Buffer.from([12, 13, 14, 15, 16, 17, 18, 19, 20]));
     expect([...history.read(12, 20)]).toEqual([13, 14, 15, 16, 17, 18, 19, 20]);
   });
-  it("accepts fractional duration in playback receipts from decoded speech", () => {
+  it("accepts fractional duration in playback receipts", () => {
     const duration = 48_128 / 48;
     expect(
-      BlackboxOutputEffectSchemas.speak_into_microphone.fields.durationMs.pipe(
+      BlackboxOutputEffectSchemas.inject_microphone_audio.fields.durationMs.pipe(
         Schema.decodeUnknownSync,
       )(duration),
     ).toEqual(duration);
@@ -542,6 +542,7 @@ describe("black-box contracts", () => {
 
   it("keeps completed routes registered and retries structured release failures", async () => {
     const names: string[] = [];
+    let remappedSource = "";
     let nextId = 50;
     let unloadFailures = 1;
     const unloads: number[] = [];
@@ -549,9 +550,15 @@ describe("black-box contracts", () => {
       if (args[0] === "info")
         return "Default Sink: base_out\nDefault Source: base_in\n";
       if (args[0] === "load-module") {
-        names.push(
-          args.find((part) => part.startsWith("sink_name="))!.slice(10),
-        );
+        const sinkName = args.find((part) => part.startsWith("sink_name="));
+        if (sinkName) names.push(sinkName.slice("sink_name=".length));
+        else {
+          expect(args[1]).toBe("module-remap-source");
+          expect(args).toContain(`master=${names[1]}.monitor`);
+          remappedSource = args
+            .find((part) => part.startsWith("source_name="))!
+            .slice("source_name=".length);
+        }
         return String(nextId++);
       }
       if (args[0] === "list" && args[2] === "sinks")
@@ -559,9 +566,12 @@ describe("black-box contracts", () => {
           .map((name, index) => `${index}\t${name}\tmodule-null-sink`)
           .join("\n");
       if (args[0] === "list" && args[2] === "sources")
-        return names
-          .map((name, index) => `${index}\t${name}.monitor\tmodule-null-sink`)
-          .join("\n");
+        return [
+          ...names.map(
+            (name, index) => `${index}\t${name}.monitor\tmodule-null-sink`,
+          ),
+          `3\t${remappedSource}\tmodule-remap-source`,
+        ].join("\n");
       if (args[0] === "unload-module") {
         unloads.push(Number(args[1]));
         if (unloadFailures-- > 0) throw new Error("injected release failure");
@@ -570,6 +580,7 @@ describe("black-box contracts", () => {
       throw new Error(`unexpected ${args.join(" ")}`);
     };
     const routes = await createSessionRoutes("retry-release", command);
+    expect(routes.microphoneSource).toBe(remappedSource);
     await expect(routes.release()).rejects.toMatchObject({
       _tag: "PulseRouteError",
       context: {
@@ -579,7 +590,7 @@ describe("black-box contracts", () => {
       },
     });
     await expect(routes.release()).resolves.toBeUndefined();
-    expect(unloads.filter((id) => id === 51)).toHaveLength(2);
+    expect(unloads.filter((id) => id === 52)).toHaveLength(2);
   });
 
   it("reports a missing parec before accepting capture waits", async () => {
@@ -999,6 +1010,8 @@ describe("black-box contracts", () => {
 
   it("releases the session when Chromium crashes during a recording action", async () => {
     const root = await mkdtemp(join(tmpdir(), "bab-recording-crash-"));
+    const path = join(root, "clip.wav");
+    await writeFile(path, toneWav([440, 554, 659]));
     let usable = true;
     let released = 0;
     const session = await BrowserAudioSession.start(
@@ -1021,15 +1034,13 @@ describe("black-box contracts", () => {
     try {
       await expect(
         runBlackboxEffect(
-          session.playMicrophone(
-            {
-              recording: {
-                start: { by: "css", value: "#record" },
-                stop: { by: "css", value: "#stop" },
-              },
+          session.playMicrophone({
+            path,
+            recording: {
+              start: { by: "css", value: "#record" },
+              stop: { by: "css", value: "#stop" },
             },
-            async () => toneWav([440, 554, 659]),
-          ),
+          }),
         ),
       ).rejects.toMatchObject({ _tag: "PageActionError" });
       expect(released).toBe(1);
@@ -1041,6 +1052,8 @@ describe("black-box contracts", () => {
 
   it("stops an opened recording without playback when the client cancels while waiting for readiness", async () => {
     const root = await mkdtemp(join(tmpdir(), "bab-recording-cancel-"));
+    const path = join(root, "clip.wav");
+    await writeFile(path, toneWav([440, 554, 659]));
     const abort = new AbortController();
     const clicked: string[] = [];
     let waiting!: () => void;
@@ -1070,12 +1083,12 @@ describe("black-box contracts", () => {
         runBlackboxEffect(
           session.playMicrophone(
             {
+              path,
               recording: {
                 start: { by: "css", value: "#record" },
                 stop: { by: "css", value: "#stop" },
               },
             },
-            async () => toneWav([440, 554, 659]),
             abort.signal,
           ),
         ),
@@ -1201,38 +1214,6 @@ describe("black-box contracts", () => {
         .digest("hex"),
     );
     await rm(root, { recursive: true, force: true });
-  });
-
-  it("rejects transcription of a non-audio artifact", async () => {
-    const dispatcher = new BlackboxSessionDispatcher({
-      recognizer: {
-        transcribe: () =>
-          Effect.die(new Error("recognizer must not receive a screenshot")),
-      },
-    });
-    const session = {
-      getArtifact: () => ({
-        kind: "screenshot",
-        id: "screenshot-1",
-        sessionId: "session-1",
-        path: "/tmp/screenshot.png",
-        uri: "file:///tmp/screenshot.png",
-        sha256: "a".repeat(64),
-        bytes: 1,
-        mimeType: "image/png",
-      }),
-      cancel: async () => undefined,
-    };
-    const sessions = dispatcher as unknown as {
-      sessions: Map<string, typeof session>;
-    };
-    sessions.sessions.set("session-1", session);
-    await expect(
-      dispatcher.dispatch({
-        method: "transcribe_audio",
-        params: { sessionId: "session-1", artifactId: "screenshot-1" },
-      }),
-    ).rejects.toMatchObject({ _tag: "AudioValidationError", exitCode: 8 });
   });
 });
 

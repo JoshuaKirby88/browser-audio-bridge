@@ -6,11 +6,11 @@ Reports contain harness-generated operation IDs, strictly ordered monotonic even
 
 A successful report is an immutable evidence manifest. The exact JSON snapshot returned by `finish_session` is persisted as the `session-report` artifact; parsing the file yields the same value the caller received. The manifest intentionally excludes its own report artifact because embedding its own checksum would be self-referential. The artifact store records and checksums the report file after sealing that snapshot.
 
-The Chromium sandbox is enabled by default. The server grants microphone permission to the requested origins. Hosted provider keys are filtered out of Chromium and Pulse client environments. Use an isolated browser session and treat page text, screenshots, transcripts, and audio artifacts as potentially sensitive test data.
+The Chromium sandbox is enabled by default. The server grants microphone permission to the requested origins. Use an isolated browser session and treat page text, screenshots, and audio artifacts as potentially sensitive test data.
 
 At the trust boundary, URL credentials are removed and sensitive query values are replaced with `[REDACTED]`. Console/page/network messages redact common token, API key, password, and session assignments. Filled values are never placed in events, and navigate URLs are redacted before persistence. Avoid placing secrets in visible page text or user-chosen local filenames.
 
-Each session owns two random-name Pulse null sinks, their exact numeric module IDs, Chromium, one `parec` output recorder, and at most one `paplay` microphone child. Only Chromium receives the route environment. Shutdown terminates and drains microphone playback, closes Chromium, terminates and drains capture, unloads only owned module IDs in reverse order, and verifies unchanged Pulse defaults. The same sequence runs on fatal resource failure, explicit cleanup, disconnect, `SIGINT`, and `SIGTERM`; cleanup errors are recorded as structured suppressed causes without replacing the initiating failure.
+Each session owns two Pulse null sinks and a virtual source, their exact numeric module IDs, Chromium, one `parec` output recorder, and at most one `paplay` microphone child. Only Chromium receives the route environment. Shutdown terminates and drains microphone playback, closes Chromium, terminates and drains capture, unloads only owned module IDs in reverse order, and verifies unchanged Pulse defaults. The same sequence runs on fatal resource failure, explicit cleanup, disconnect, `SIGINT`, and `SIGTERM`; cleanup errors are recorded as structured suppressed causes without replacing the initiating failure.
 
 Cleanup is deliberately narrow:
 

@@ -548,15 +548,14 @@ export class BrowserAudioSession {
   }
   playMicrophone(
     raw: MicrophoneInput,
-    loadAudio = () => this.readMicrophoneInput(raw),
     requestSignal?: AbortSignal,
   ): Effect.Effect<PlaybackReceipt, HarnessError> {
     return Effect.tryPromise({
       try: async () => {
         this.ensureRunning();
         const signal = requestSignal
-          ? AbortSignal.any([requestSignal, this.workSignal])
-          : this.workSignal;
+          ? AbortSignal.any([requestSignal, this.work.signal])
+          : this.work.signal;
         assertNotCancelled(signal);
         const input = {
           prerollMs: 250,
@@ -583,7 +582,7 @@ export class BrowserAudioSession {
         let primaryError: unknown;
 
         try {
-          const bytes = await loadAudio();
+          const bytes = await this.readMicrophoneInput(raw);
           this.ensureRunning();
           assertNotCancelled(signal);
           const normalized = await this.codec.normalize(bytes),
@@ -700,7 +699,6 @@ export class BrowserAudioSession {
         [
           "InvalidInputError",
           "MicrophoneBusyError",
-          "SynthesisError",
           "SessionClosedError",
           "AudioValidationError",
           "AudioConversionError",
@@ -856,9 +854,6 @@ export class BrowserAudioSession {
     return this.store.read(artifact);
   }
   private readonly work = new AbortController();
-  get workSignal(): AbortSignal {
-    return this.work.signal;
-  }
   getArtifact(id: string): Artifact {
     const a = this.store.artifacts.find((x) => x.id === id);
     if (!a) throw errors.invalid("unknown session artifact", { id });

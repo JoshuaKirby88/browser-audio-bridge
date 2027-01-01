@@ -1,12 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
-import { homedir, tmpdir } from "node:os";
+import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
-import { Effect, Schema } from "effect";
-import { hostedSpeechFromEnv, type HostedSpeech } from "../providers/hosted.js";
-import { normalizeAudio } from "../audio/codec.js";
+import { Schema } from "effect";
 import {
-  ArtifactId,
   errors,
   SessionId,
   OperationId,
@@ -27,21 +23,12 @@ import {
   BlackboxPageConditionEffectSchema,
   BlackboxPlaybackReceiptEffectSchema,
   BlackboxReportEffectSchema,
-  BlackboxRecordingEffectSchema,
   BlackboxSessionStartedEffectSchema,
   BlackboxStartSessionEffectSchema,
-  BlackboxTranscriptEffectSchema,
   TimeoutMs,
   decodeBlackboxExternal,
 } from "./types.js";
-import { ArtifactStore } from "../artifacts/store.js";
 import { asId } from "../domain.js";
-import {
-  makeToneSpeechSynthesizer,
-  type SpeechRecognizerService,
-  type SpeechSynthesizerService,
-} from "../providers/index.js";
-
 const id = { id: Schema.optional(Schema.String) };
 const command = <M extends string, P extends Schema.Schema.Any>(
   method: M,
@@ -73,20 +60,6 @@ const microphoneEnvelope = Schema.Struct({
   sessionId: SessionId,
   input: BlackboxMicrophoneInputEffectSchema,
 });
-const speechEnvelope = Schema.Struct({
-  sessionId: SessionId,
-  text: Schema.String.pipe(
-    Schema.trimmed(),
-    Schema.minLength(1),
-    Schema.maxLength(4096),
-  ),
-  recording: Schema.optional(BlackboxRecordingEffectSchema),
-});
-const artifactEnvelope = Schema.Struct({
-  sessionId: SessionId,
-  artifactId: ArtifactId,
-});
-
 const { artifactRoot: ArtifactRoot, ...startFields } =
   BlackboxStartSessionEffectSchema.fields;
 const startEnvelope = Schema.Struct({
@@ -103,8 +76,6 @@ export const BlackboxToolInputSchemas = {
   await_capture: captureReference,
   capture_site_audio: outputEnvelope,
   inject_microphone_audio: microphoneEnvelope,
-  speak_into_microphone: speechEnvelope,
-  transcribe_audio: artifactEnvelope,
   finish_session: sessionReference,
 } as const;
 export const BlackboxCommandEffectSchema = Schema.Union(
@@ -122,8 +93,6 @@ export const BlackboxCommandEffectSchema = Schema.Union(
   command("await_capture", captureReference),
   command("playMicrophone", microphoneEnvelope),
   command("inject_microphone_audio", microphoneEnvelope),
-  command("speak_into_microphone", speechEnvelope),
-  command("transcribe_audio", artifactEnvelope),
   command("finish", sessionReference),
   command("finish_session", sessionReference),
 );
@@ -146,8 +115,6 @@ export const BlackboxOutputEffectSchemas = {
   start_capture: Schema.Struct({ operationId: OperationId }),
   await_capture: BlackboxAudioArtifactEffectSchema,
   inject_microphone_audio: BlackboxPlaybackReceiptEffectSchema,
-  speak_into_microphone: BlackboxPlaybackReceiptEffectSchema,
-  transcribe_audio: BlackboxTranscriptEffectSchema,
   finish_session: BlackboxReportEffectSchema,
 } as const;
 export type BlackboxToolName = keyof typeof BlackboxOutputEffectSchemas;
@@ -164,20 +131,17 @@ export class BlackboxSessionDispatcher {
       >;
     }
   >();
-  private temporary = new Set<string>();
   private readonly pendingStarts = new Set<Promise<unknown>>();
   private readonly shutdown = new AbortController();
   private closePromise?: Promise<void>;
-  private readonly offlineProviders: boolean;
-  private readonly providers: BlackboxProviderServices;
-  private providerSynthesizer: Promise<SpeechSynthesizerService> | undefined;
   constructor(
-    configuration: boolean | BlackboxProviderServices = false,
-    offline = false,
-  ) {
-    this.offlineProviders = configuration === true || offline;
-    this.providers = typeof configuration === "object" ? configuration : {};
-  }
+    private readonly defaultArtifactRoot = join(
+      homedir(),
+      ".local",
+      "state",
+      "browser-audio-bridge",
+    ),
+  ) {}
   async dispatch(raw: unknown, signal?: AbortSignal): Promise<unknown> {
     if (this.shutdown.signal.aborted || signal?.aborted)
       throw errors.closed("client disconnected or cancelled the request");
@@ -191,7 +155,6 @@ export class BlackboxSessionDispatcher {
       if (session?.isClosed) {
         this.sessions.delete(session.id);
         this.captures.delete(session.id);
-        await this.cleanupTemporaryIfIdle();
       }
       throw cause;
     }
@@ -288,102 +251,16 @@ export class BlackboxSessionDispatcher {
           await runBlackboxEffect(
             this.get(command.params.sessionId).playMicrophone(
               command.params.input,
-              undefined,
               requestSignal,
             ),
           ),
         );
-      case "speak_into_microphone": {
-        const session = this.get(command.params.sessionId);
-        const { text, recording } = command.params;
-        if (this.providers.hosted) {
-          const hosted = this.providers.hosted;
-          const signal = this.workSignal(session, requestSignal);
-          return validateOutput(
-            "speak_into_microphone",
-            await runBlackboxEffect(
-              session.playMicrophone(
-                recording ? { recording } : {},
-                async () => {
-                  const audio = await hosted.synthesize(text, signal);
-                  signal.throwIfAborted();
-                  try {
-                    const wav = await normalizeAudio(
-                      audio,
-                      15_000,
-                      undefined,
-                      "mp3",
-                    );
-                    signal.throwIfAborted();
-                    return wav;
-                  } catch {
-                    throw errors.provider(
-                      signal.aborted
-                        ? "speech request cancelled"
-                        : "speech provider returned an unreadable MP3",
-                    );
-                  }
-                },
-                signal,
-              ),
-            ),
-          );
-        }
-        const synthesizer = await this.getSynthesizer();
-        if (!synthesizer)
-          throw errors.provider(
-            "speech synthesizer is not configured; set BAB_SPEECH_PROVIDER",
-          );
-        const artifact = await runBlackboxEffect(
-          synthesizer.synthesize({ text: command.params.text }),
-        );
-        return validateOutput(
-          "speak_into_microphone",
-          await runBlackboxEffect(
-            session.playMicrophone({
-              path: artifact.path,
-              ...(command.params.recording
-                ? { recording: command.params.recording }
-                : {}),
-            }),
-          ),
-        );
-      }
-      case "transcribe_audio": {
-        const session = this.get(command.params.sessionId);
-        const artifact = session.getArtifact(command.params.artifactId);
-        if (artifact.kind !== "audio")
-          throw errors.audio("transcribe_audio requires an audio artifact", {
-            artifactId: artifact.id,
-            kind: artifact.kind,
-          });
-        if (this.providers.hosted)
-          return validateOutput(
-            "transcribe_audio",
-            await this.providers.hosted.transcribe(
-              artifact,
-              this.workSignal(session, requestSignal),
-            ),
-          );
-        const recognizer =
-          this.providers.recognizer ??
-          (this.offlineProviders ? hashRecognizer : undefined);
-        if (!recognizer)
-          throw errors.transcription(
-            "speech recognizer is not configured; set BAB_SPEECH_PROVIDER",
-          );
-        return validateOutput(
-          "transcribe_audio",
-          await runBlackboxEffect(recognizer.transcribe(artifact)),
-        );
-      }
       case "finish":
       case "finish_session": {
         const session = this.get(command.params.sessionId);
         const report = await runBlackboxEffect(session.finish());
         this.sessions.delete(session.id);
         this.captures.delete(session.id);
-        await this.cleanupTemporaryIfIdle();
         return validateOutput("finish_session", report);
       }
     }
@@ -397,13 +274,7 @@ export class BlackboxSessionDispatcher {
       : this.shutdown.signal;
     const artifactRoot =
       params.artifactRoot ??
-      ((this.providers.artifactRoot ??
-        join(
-          homedir(),
-          ".local",
-          "state",
-          "browser-audio-bridge",
-        )) as typeof ArtifactRoot.Type);
+      decodeBlackboxExternal(ArtifactRoot, this.defaultArtifactRoot);
     let cancel: ((reason: unknown) => Promise<void>) | undefined;
     const cancelled = () => errors.closed("session startup cancelled");
     const stop = () => {
@@ -428,11 +299,6 @@ export class BlackboxSessionDispatcher {
       signal.removeEventListener("abort", stop);
     }
   }
-  private workSignal(session: BrowserAudioSession, signal?: AbortSignal) {
-    const signals = [this.shutdown.signal, session.workSignal];
-    if (signal) signals.push(signal);
-    return AbortSignal.any(signals);
-  }
   private get(sessionId: string) {
     const session = this.sessions.get(sessionId);
     if (!session) throw errors.closed("unknown black-box session");
@@ -447,38 +313,10 @@ export class BlackboxSessionDispatcher {
       await Promise.allSettled(this.pendingStarts);
       this.sessions.clear();
       this.captures.clear();
-      await this.cleanupTemporary();
       const failed = sessions.find((result) => result.status === "rejected");
       if (failed) throw failed.reason;
     })();
     return this.closePromise;
-  }
-  private async getSynthesizer(): Promise<
-    SpeechSynthesizerService | undefined
-  > {
-    if (this.providers.synthesizer) return this.providers.synthesizer;
-    if (!this.offlineProviders) return undefined;
-    this.providerSynthesizer ??= (async () => {
-      const root = await mkdtemp(join(tmpdir(), "bab-blackbox-provider-"));
-      this.temporary.add(root);
-      const store = new ArtifactStore(root, asId.session("provider"));
-      await store.initialize();
-      return makeToneSpeechSynthesizer(store);
-    })();
-    return this.providerSynthesizer;
-  }
-  private async cleanupTemporaryIfIdle(): Promise<void> {
-    if (this.sessions.size) return;
-    await this.cleanupTemporary();
-    this.providerSynthesizer = undefined;
-  }
-  private async cleanupTemporary(): Promise<void> {
-    await Promise.all(
-      [...this.temporary].map((path) =>
-        rm(path, { recursive: true, force: true }),
-      ),
-    );
-    this.temporary.clear();
   }
 }
 
@@ -501,34 +339,9 @@ function validateOutput<N extends BlackboxToolName>(
   }
 }
 
-export interface BlackboxProviderServices {
-  readonly artifactRoot?: string;
-  readonly hosted?: HostedSpeech;
-  readonly synthesizer?: SpeechSynthesizerService;
-  readonly recognizer?: SpeechRecognizerService;
-}
-export function blackboxDispatcherFromEnv(
-  offlineProviders: boolean,
-  env = process.env,
-) {
+export function blackboxDispatcherFromEnv(env = process.env) {
   const artifactRoot = env.BAB_ARTIFACT_ROOT;
   if (artifactRoot && !isAbsolute(artifactRoot))
     throw errors.invalid("BAB_ARTIFACT_ROOT must be an absolute path");
-  const hosted = offlineProviders ? undefined : hostedSpeechFromEnv(env);
-  return new BlackboxSessionDispatcher(
-    {
-      ...(artifactRoot ? { artifactRoot } : {}),
-      ...(hosted ? { hosted } : {}),
-    },
-    offlineProviders,
-  );
+  return new BlackboxSessionDispatcher(artifactRoot);
 }
-
-const hashRecognizer: SpeechRecognizerService = {
-  transcribe: (audio) =>
-    Effect.succeed({
-      text: `offline fixture audio ${audio.sha256.slice(0, 12)}`,
-      confidence: 1,
-      sourceSha256: audio.sha256,
-    }),
-};

@@ -65,7 +65,7 @@ async function failedReport(root: string) {
     return undefined;
   });
 }
-function stdioClient(offline = true) {
+function stdioClient() {
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [
@@ -76,7 +76,6 @@ function stdioClient(offline = true) {
       "--stdio",
       "--mode",
       "controlled",
-      ...(offline ? ["--offline-providers"] : []),
     ],
     cwd: process.cwd(),
     stderr: "pipe",
@@ -390,7 +389,7 @@ describe("review regression probes", () => {
     }
   }, 20000);
 
-  it("exercises all eight tools through a real stdio MCP process with offline providers", async () => {
+  it("exercises the controlled-site file tools through a real stdio MCP process", async () => {
     const root = await mkdtemp(join(tmpdir(), "bab-stdio-"));
     const fixture = await startFixture(0);
     const answer = join(root, "answer.wav");
@@ -413,14 +412,11 @@ describe("review regression probes", () => {
       const sessionId = started.sessionId;
       await call("observe_page", { sessionId });
       const q1 = await call("wait_for_question", { sessionId });
-      const transcript = await call("transcribe_audio", {
+      expect(q1.source.path).toMatch(/\.wav$/);
+      await call("queue_microphone_audio", {
         sessionId,
-        artifactId: q1.source.id,
-      });
-      expect(transcript.text).toContain("one");
-      await call("speak_into_microphone", {
-        sessionId,
-        text: "offline provider answer",
+        audioPath: answer,
+        expectedFrequencies: [784, 880, 988],
       });
       expect(
         (await call("wait_for_submission_result", { sessionId })).oracle.pass,
@@ -447,7 +443,7 @@ describe("review regression probes", () => {
   it("persists failure and closes an active MCP session when stdio disconnects", async () => {
     const root = await mkdtemp(join(tmpdir(), "bab-disconnect-"));
     const fixture = await startFixture(0);
-    const { transport, client } = stdioClient(false);
+    const { transport, client } = stdioClient();
     try {
       await client.connect(transport);
       const response = await client.callTool({
@@ -470,7 +466,7 @@ describe("review regression probes", () => {
   it("SIGINT closes an active real stdio MCP session", async () => {
     const root = await mkdtemp(join(tmpdir(), "bab-mcp-signal-"));
     const fixture = await startFixture(0);
-    const { transport, client } = stdioClient(false);
+    const { transport, client } = stdioClient();
     try {
       await client.connect(transport);
       const response = await client.callTool({

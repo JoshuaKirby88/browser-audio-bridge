@@ -295,13 +295,9 @@ async function stdio(mcp = false) {
     };
     activeFinalizers.add(close);
     await import("./mcp/server.js").then((m) =>
-      m.runMcpServer(
-        (value) => {
-          dispatcher = value;
-        },
-        args.includes("--offline-providers"),
-        mode,
-      ),
+      m.runMcpServer((value) => {
+        dispatcher = value;
+      }, mode),
     );
     return;
   }
@@ -312,7 +308,7 @@ async function stdio(mcp = false) {
       ? new controlledProtocol!.SessionDispatcher(
           args.includes("--offline-providers"),
         )
-      : blackboxDispatcherFromEnv(args.includes("--offline-providers"));
+      : blackboxDispatcherFromEnv();
   const close = async (reason: HarnessError) => {
     await dispatcher.close(reason);
   };

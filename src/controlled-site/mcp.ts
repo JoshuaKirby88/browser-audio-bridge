@@ -2,6 +2,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { McpToolSchemas, SessionDispatcher } from "../protocol.js";
 import type { HarnessError } from "../domain.js";
+import { version } from "../version.js";
 
 type Dispatcher = {
   dispatch(command: {
@@ -15,15 +16,13 @@ export function createControlledMcpServer(
 ) {
   const server = new McpServer({
     name: "browser-audio-bridge-controlled",
-    version: "0.1.0",
+    version,
   });
   const entries: [keyof typeof McpToolSchemas, string][] = [
     ["start_session", "Start controlled session"],
     ["observe_page", "Observe page"],
     ["wait_for_question", "Wait for question"],
     ["queue_microphone_audio", "Queue synthetic audio"],
-    ["speak_into_microphone", "Synthesize answer"],
-    ["transcribe_audio", "Transcribe artifact"],
     ["wait_for_submission_result", "Wait for submission"],
     ["finish_session", "Finish session"],
   ];
@@ -65,10 +64,9 @@ export function createControlledMcpServer(
 }
 export async function runControlledMcpServer(
   onDispatcher?: (dispatcher: Dispatcher) => void,
-  offlineProviders = false,
 ) {
   const transport = new StdioServerTransport(),
-    dispatcher = new SessionDispatcher(offlineProviders);
+    dispatcher = new SessionDispatcher();
   let done!: () => void, fail!: (e: unknown) => void;
   const shutdown = new Promise<void>((resolve, reject) => {
     done = resolve;

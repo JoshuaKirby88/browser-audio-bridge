@@ -7,7 +7,6 @@ import {
   HttpUrl,
   OperationId,
   SessionId,
-  Sha256,
 } from "../domain.js";
 
 const nonEmpty = Schema.String.pipe(Schema.trimmed(), Schema.minLength(1));
@@ -301,11 +300,6 @@ export const BlackboxPlaybackReceiptEffectSchema = Schema.Struct({
   startedAt: isoTimestamp,
   endedAt: isoTimestamp,
   durationMs: Schema.Number.pipe(Schema.between(0.001, 120_000)),
-});
-export const BlackboxTranscriptEffectSchema = Schema.Struct({
-  text: Schema.String,
-  confidence: Schema.optional(Schema.Number.pipe(Schema.between(0, 1))),
-  sourceSha256: Sha256,
 });
 export const BlackboxSessionStartedEffectSchema = Schema.Struct({
   sessionId: SessionId,

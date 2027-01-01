@@ -1,5 +1,5 @@
 import { execFile, spawn } from "node:child_process";
-import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { createInterface } from "node:readline";
 import { join } from "node:path";
@@ -10,7 +10,6 @@ import { describe, expect, it } from "vitest";
 import { normalizeAudio } from "../../src/audio/codec.js";
 import { analyzeSignature } from "../../src/audio/oracle.js";
 import { durationMs, toneWav } from "../../src/audio/wav.js";
-import { runProcess } from "../../src/blackbox/process.js";
 import { pulseDefaults } from "../../src/blackbox/pulse/router.js";
 import { requestBody, serve } from "../support/http.js";
 
@@ -23,11 +22,6 @@ const answers = [
   [440, 659, 988],
   [554, 784, 880],
 ] as const;
-const prompts = ["When does the meeting start?", "What room should we use?"];
-const replies = [
-  "The meeting starts at nine.",
-  "Let's use the room next to reception.",
-];
 const app = `<!doctype html><meta charset="utf-8"><title>Voice notes</title>
 <label for="title">Session title</label><input id="title">
 <button id="listen" aria-label="Play prompt">▶</button>
@@ -88,7 +82,7 @@ play('/chime').then(() => { state.textContent = 'Ready'; });
 </script>`;
 
 describe("npm-installed MCP in a text-only coding client", () => {
-  it("uses real Chromium audio for two rounds of hosted speech and verifies native uploads", async () => {
+  it("captures and injects WAVs over MCP and verifies two Chromium recordings", async () => {
     const root = await mkdtemp(join(tmpdir(), "bab-installed-mcp-"));
     const artifacts = join(root, "artifacts");
     const uploads = new Map<
@@ -116,75 +110,6 @@ describe("npm-installed MCP in a text-only coding client", () => {
           .writeHead(200, { "Content-Type": "text/html; charset=utf-8" })
           .end(app);
       }
-    });
-    const requests: { endpoint?: string; auth?: string; valid: boolean }[] = [];
-    let throttled = false;
-    const mp3 = await Promise.all(
-      answers.map(
-        async (signature) =>
-          (
-            await runProcess(
-              "ffmpeg",
-              [
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-f",
-                "wav",
-                "-i",
-                "pipe:0",
-                "-codec:a",
-                "libmp3lame",
-                "-f",
-                "mp3",
-                "pipe:1",
-              ],
-              { stdin: toneWav(signature), timeoutMs: 5000 },
-            )
-          ).stdout,
-      ),
-    );
-    const speech = await serve(async (request, response) => {
-      const header = {
-        ...(request.url ? { endpoint: request.url } : {}),
-        ...(request.headers.authorization
-          ? { auth: request.headers.authorization }
-          : {}),
-      };
-      const body = await requestBody(request);
-      if (request.url === "/v1/audio/transcriptions") {
-        const form = await new Response(new Uint8Array(body), {
-          headers: { "Content-Type": request.headers["content-type"]! },
-        }).formData();
-        const bytes = Buffer.from(
-          await (form.get("file") as File).arrayBuffer(),
-        );
-        const turn = questions.findIndex(
-          (signature) => analyzeSignature(bytes, signature).pass,
-        );
-        const valid = turn !== -1 && form.get("model") === "stt-fixture";
-        requests.push({ ...header, valid });
-        response
-          .writeHead(valid ? 200 : 422, { "Content-Type": "application/json" })
-          .end(JSON.stringify({ text: prompts[turn] }));
-      } else if (request.url === "/v1/audio/speech") {
-        const payload = JSON.parse(body.toString());
-        const turn = replies.indexOf(payload.input);
-        const valid =
-          turn !== -1 &&
-          payload.model === "tts-fixture" &&
-          payload.voice === "fixture" &&
-          payload.response_format === "mp3";
-        requests.push({ ...header, valid });
-        if (!throttled) {
-          throttled = true;
-          response.writeHead(429).end("slow down");
-        } else {
-          response
-            .writeHead(valid ? 200 : 422, { "Content-Type": "audio/mpeg" })
-            .end(mp3[turn]);
-        }
-      } else response.writeHead(404).end();
     });
     const defaults = await pulseDefaults();
     const modules = async () =>
@@ -221,7 +146,7 @@ describe("npm-installed MCP in a text-only coding client", () => {
       const bin = join(root, "node_modules", ".bin", "browser-audio-bridge");
       expect(
         (await execute(bin, ["--version"], { cwd: root })).stdout.trim(),
-      ).toBe("0.1.0");
+      ).toBe("0.2.0");
       expect(
         (await execute(bin, ["install-browser", "--dry-run"], { cwd: root }))
           .stdout,
@@ -240,12 +165,6 @@ describe("npm-installed MCP in a text-only coding client", () => {
           ),
         ),
         BAB_ARTIFACT_ROOT: artifacts,
-        BAB_SPEECH_PROVIDER: "compatible",
-        BAB_SPEECH_BASE_URL: `${speech.url}/v1`,
-        BAB_SPEECH_API_KEY: "fake-key",
-        BAB_TTS_MODEL: "tts-fixture",
-        BAB_TTS_VOICE: "fixture",
-        BAB_STT_MODEL: "stt-fixture",
       };
       transport = new StdioClientTransport({
         command: bin,
@@ -272,12 +191,11 @@ describe("npm-installed MCP in a text-only coding client", () => {
           throw new Error(`${name} failed: ${JSON.stringify(result.content)}`);
         return result.structuredContent as Record<string, unknown>;
       }
-      const unknown = await call("speak_into_microphone", {
-        sessionId: "unknown",
-        text: "should not leave the process",
-      });
-      expect(unknown.isError).toBe(true);
-      expect(requests).toHaveLength(0);
+      const toolNames = (await client.listTools()).tools.map(
+        (entry) => entry.name,
+      );
+      expect(toolNames).not.toContain("speak_into_microphone");
+      expect(toolNames).not.toContain("transcribe_audio");
       const { sessionId } = await tool("start_session", { url: appServer.url });
       const observe = await tool("observe_page", { sessionId });
       const controls = observe.interactiveElements as {
@@ -301,7 +219,7 @@ describe("npm-installed MCP in a text-only coding client", () => {
         sessionId,
         condition: { type: "textPresent", value: "Ready" },
       });
-      for (const [turn, reply] of replies.entries()) {
+      for (const [turn, signature] of answers.entries()) {
         const { operationId } = await tool("start_capture", {
           sessionId,
           options: { fromNow: true, trailingSilenceMs: 800, timeoutMs: 10_000 },
@@ -314,32 +232,26 @@ describe("npm-installed MCP in a text-only coding client", () => {
           sessionId,
           operationId,
         });
-        const transcript = await tool("transcribe_audio", {
+        expect(
+          analyzeSignature(
+            await readFile(captured.path as string),
+            questions[turn]!,
+            questions[1 - turn],
+          ),
+        ).toMatchObject({ pass: true, crossTurnMatch: false });
+        const wavPath = join(root, `clip-${turn}.wav`);
+        await writeFile(wavPath, toneWav(signature));
+        await tool("inject_microphone_audio", {
           sessionId,
-          artifactId: captured.id,
-        });
-        expect(transcript).toMatchObject({
-          text: prompts[turn],
-          sourceSha256: captured.sha256,
-        });
-        const input = {
-          sessionId,
-          text: reply,
-          recording: {
-            start: { by: "role", role: "button", name: "Record" },
-            ready: { type: "textPresent", value: "Recording" },
-            stop: { by: "role", role: "button", name: "Stop" },
+          input: {
+            path: wavPath,
+            recording: {
+              start: { by: "role", role: "button", name: "Record" },
+              ready: { type: "textPresent", value: "Recording" },
+              stop: { by: "role", role: "button", name: "Stop" },
+            },
           },
-        };
-        if (turn === 0) {
-          const failed = await call("speak_into_microphone", input);
-          expect(failed.isError).toBe(true);
-          expect(JSON.stringify(failed.content)).toContain("HTTP 429");
-          const stillReady = await tool("observe_page", { sessionId });
-          expect(stillReady.visibleText).toContain("Prompt played");
-          expect(uploads.size).toBe(0);
-        }
-        await tool("speak_into_microphone", input);
+        });
         await tool("wait_for_page", {
           sessionId,
           condition: {
@@ -359,13 +271,6 @@ describe("npm-installed MCP in a text-only coding client", () => {
         });
         expect(durationMs(decoded)).toBeLessThan(2600);
       }
-      expect(requests.map((r) => [r.endpoint, r.auth, r.valid])).toEqual([
-        ["/v1/audio/transcriptions", "Bearer fake-key", true],
-        ["/v1/audio/speech", "Bearer fake-key", true],
-        ["/v1/audio/speech", "Bearer fake-key", true],
-        ["/v1/audio/transcriptions", "Bearer fake-key", true],
-        ["/v1/audio/speech", "Bearer fake-key", true],
-      ]);
       const report = await tool("finish_session", { sessionId });
       expect(report.status).toBe("finished");
       expect(await readdir(join(artifacts, sessionId as string))).not.toContain(
@@ -434,7 +339,6 @@ describe("npm-installed MCP in a text-only coding client", () => {
     } finally {
       await client.close();
       await transport?.close();
-      await speech.close();
       await appServer.close();
       await rm(root, { recursive: true, force: true });
     }

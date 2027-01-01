@@ -31,9 +31,7 @@ describe("contracts", () => {
         "finish_session",
         "inject_microphone_audio",
         "observe_page",
-        "speak_into_microphone",
         "start_session",
-        "transcribe_audio",
         "wait_for_page",
       ].sort(),
     );

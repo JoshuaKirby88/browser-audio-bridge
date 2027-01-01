@@ -1,6 +1,6 @@
 {
   "name": "browser-audio-bridge",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Give coding agents browser audio input and output through MCP",
   "type": "module",
   "engines": {

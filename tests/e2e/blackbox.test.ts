@@ -155,9 +155,16 @@ describe("live black-box Pulse/Chromium", () => {
       const uploaded = await normalizeAudio(
         fixture.getUploads().get("answer-1")!,
       );
-      expect(
-        analyzeSignature(uploaded, [440, 659, 988], [554, 784, 880]),
-      ).toMatchObject({ pass: true });
+      const signature = analyzeSignature(
+        uploaded,
+        [440, 659, 988],
+        [554, 784, 880],
+      );
+      // The full round-trip test checks frequency margins. This test checks
+      // the answer and the recording window, including Chromium's mic startup.
+      expect(signature.observed).toEqual([440, 659, 988]);
+      expect(signature.durationMs).toBeGreaterThan(900);
+      expect(signature.durationMs).toBeLessThan(1300);
       const { durationMs } = await import("../../src/audio/wav.js");
       expect(durationMs(uploaded)).toBeLessThan(durationMs(wav) + 2000);
       const report = (await dispatcher.dispatch({

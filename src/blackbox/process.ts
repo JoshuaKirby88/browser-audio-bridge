@@ -48,7 +48,7 @@ export function runProcess(
         }, options.timeoutMs)
       : undefined;
     child.once("error", reject);
-    child.once("exit", (exitCode, signal) => {
+    child.once("close", (exitCode, signal) => {
       if (timer) clearTimeout(timer);
       if (killTimer) clearTimeout(killTimer);
       const evidence = {

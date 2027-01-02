@@ -495,16 +495,14 @@ describe("npm-installed browser MCP", () => {
       ).rejects.toThrow("disabled");
       await page.goto("about:blank");
       await expect
-        .poll(
-          async () =>
-            (
-              await audioClient.callTool({
-                name: "status",
-                arguments: { sessionId: listening.sessionId },
-              })
-            ).isError,
-        )
-        .toBe(true);
+        .poll(async () => {
+          const state = await audioClient.callTool({
+            name: "status",
+            arguments: { sessionId: listening.sessionId },
+          });
+          return state.isError ? JSON.stringify(state.content) : "";
+        })
+        .toContain("Chrome tab audio capture stopped");
     } finally {
       peer?.terminate();
       await Promise.all([browser.close(), notes.close()]);

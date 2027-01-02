@@ -3,7 +3,7 @@ import { normalizeBrowserWav } from "./normalize.js";
 import type { Frame } from "playwright";
 import { TabResampler } from "./tab-resampler.js";
 import { tabPcmWorklet, packetLimit } from "./tab-pcm.js";
-import { errors } from "../../domain.js";
+import { errors, type HarnessError } from "../../domain.js";
 import {
   PcmOutputRecorder,
   type PcmCaptureOptions,
@@ -181,8 +181,8 @@ function attachedRecorder(
   let converter: TabResampler | undefined;
   let watchdog: NodeJS.Timeout | undefined;
   let closed = false;
-  let failure: Error | undefined;
-  let onLost: (() => void) | undefined;
+  let failure: HarnessError | undefined;
+  let onLost: ((cause?: HarnessError) => void) | undefined;
   let preparing: Promise<void> | undefined;
   const pcm = new PcmOutputRecorder(() => {
     if (failure) throw failure;
@@ -194,7 +194,7 @@ function attachedRecorder(
       cause: String(reason),
     });
     clearInterval(watchdog);
-    onLost?.();
+    onLost?.(failure);
   }
 
   // Chrome pushes packets from a private execution context. The page cannot
@@ -292,6 +292,7 @@ function attachedRecorder(
         binding,
         origin,
         worklet: tabPcmWorklet,
+        preferWorklet: process.platform === "darwin",
         packetLimit,
       };
       // The user still chooses the tab and grants audio in Chrome's picker.
@@ -343,9 +344,9 @@ function attachedRecorder(
       return preparing;
     },
     timeline: pcm.timeline,
-    onLost(callback: () => void) {
+    onLost(callback: (cause?: HarnessError) => void) {
       onLost = callback;
-      if (failure || !tab.connected) callback();
+      if (failure || !tab.connected) callback(failure);
     },
     capture: (options: PcmCaptureOptions) => pcm.capture(options),
     async close() {
@@ -363,12 +364,14 @@ async function installCapture({
   binding,
   origin,
   worklet,
+  preferWorklet,
   packetLimit,
 }: {
   key: string;
   binding: string;
   origin: string;
   worklet: string;
+  preferWorklet: boolean;
   packetLimit: number;
 }) {
   const scope = globalThis as unknown as Record<string, unknown>;
@@ -505,7 +508,7 @@ async function installCapture({
       }) => Source;
     };
     let source: Source | undefined;
-    if (MediaStreamTrackProcessor) {
+    if (MediaStreamTrackProcessor && !preferWorklet) {
       try {
         source = new MediaStreamTrackProcessor({
           track: shared.getAudioTracks()[0]!,
@@ -521,8 +524,9 @@ async function installCapture({
       if (closed) throw new Error("Chrome could not read shared tab audio");
       return;
     }
-    // Use the same low-latency playback clock as the virtual microphone.
-    clock = new AudioContext({ sampleRate: 48000, latencyHint: "interactive" });
+    // On macOS use the same continuously pulled, buffered audio graph
+    // as standalone capture. Direct track reads can stall on hosted Macs.
+    clock = new AudioContext({ sampleRate: 48000, latencyHint: "playback" });
     const input = clock.createMediaStreamSource(shared);
     const silence = clock.createConstantSource();
     silence.offset.value = 0;

@@ -86,6 +86,9 @@ export async function openPortableAudio(
         },
       }),
       onLost(callback: () => void) {
+        // Playwright supplies a Page to these listeners. Keep it out of
+        // the session's error diagnostics.
+        const ended = () => callback();
         const checkNavigation = (frame: Frame) => {
           if (
             frame === page.mainFrame() &&
@@ -93,12 +96,12 @@ export async function openPortableAudio(
           )
             callback();
         };
-        page.once("close", callback);
-        page.once("crash", callback);
+        page.once("close", ended);
+        page.once("crash", ended);
         page.on("framenavigated", checkNavigation);
         unsubscribe = () => {
-          page.off("close", callback);
-          page.off("crash", callback);
+          page.off("close", ended);
+          page.off("crash", ended);
           page.off("framenavigated", checkNavigation);
         };
         capture?.onLost(callback);

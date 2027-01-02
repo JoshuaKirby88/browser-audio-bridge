@@ -179,6 +179,9 @@ export type BlackboxToolName = keyof typeof BlackboxOutputEffectSchemas;
 
 export class BlackboxSessionDispatcher {
   private sessions = new Map<string, BrowserAudioSession>();
+  // Keep a bounded diagnostic after teardown so the next tool call can
+  // explain why a previously valid connection disappeared.
+  private readonly lostSessions = new Map<string, HarnessError>();
   private captures = new Map<
     string,
     {
@@ -429,12 +432,15 @@ export class BlackboxSessionDispatcher {
       }
       if (audio) {
         cancel = (reason) => session.cancel(reason);
-        const lost = () => {
+        const lost = (
+          cause: HarnessError = errors.closed("tab audio connection ended"),
+        ) => {
+          if (this.lostSessions.size >= 16)
+            this.lostSessions.delete(this.lostSessions.keys().next().value!);
+          this.lostSessions.set(session.id, cause);
           this.sessions.delete(session.id);
           this.captures.delete(session.id);
-          void session
-            .cancel(errors.closed("tab audio connection ended"))
-            .catch(() => {});
+          void session.cancel(cause).catch(() => {});
         };
         try {
           const connected = await session.connectAudio(
@@ -458,7 +464,11 @@ export class BlackboxSessionDispatcher {
   }
   private get(sessionId: string) {
     const session = this.sessions.get(sessionId);
-    if (!session) throw errors.closed("unknown black-box session");
+    if (!session)
+      throw (
+        this.lostSessions.get(sessionId) ??
+        errors.closed("unknown black-box session")
+      );
     return session;
   }
   close(reason: HarnessError = errors.closed("client disconnected")) {

@@ -97,7 +97,7 @@ type SessionRoutes = Pick<
 };
 type SessionRecorder = Pick<RenderedOutputRecorder, "capture" | "close"> & {
   timeline?: RenderedOutputRecorder["timeline"];
-  onLost?: (callback: () => void) => void;
+  onLost?: (callback: (cause?: HarnessError) => void) => void;
   prepare?: (timeoutMs: number) => Promise<void>;
 };
 type SessionBrowser =
@@ -571,7 +571,11 @@ export class BrowserAudioSession {
   }
   private connection: AudioConnection | undefined;
 
-  async connectAudio(listen: boolean, live: boolean, onLost: () => void) {
+  async connectAudio(
+    listen: boolean,
+    live: boolean,
+    onLost: (cause?: HarnessError) => void,
+  ) {
     this.ensureRunning();
     this.recorder.onLost?.(onLost);
     if (listen) await this.recorder.prepare?.(this.defaultTimeout);

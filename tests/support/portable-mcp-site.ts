@@ -208,11 +208,13 @@ async function waitForConnection() {
 
 document.querySelector('#connect').onclick = async () => {
   try {
+    status.textContent = 'Listing devices';
     const devices = await navigator.mediaDevices.enumerateDevices();
     const microphones = devices.filter((device) => device.kind === 'audioinput');
     const cameras = devices.filter((device) => device.kind === 'videoinput');
     if (microphones.length !== 1 || cameras.length !== 1)
       throw new Error('Expected only virtual input devices');
+    status.textContent = 'Opening microphone and camera';
     const stream = await navigator.mediaDevices.getUserMedia({
       audio: { deviceId: { exact: microphones[0].deviceId } },
       video: { deviceId: { exact: cameras[0].deviceId } },
@@ -220,6 +222,7 @@ document.querySelector('#connect').onclick = async () => {
     if (stream.getAudioTracks().length !== 1 || stream.getVideoTracks().length !== 1)
       throw new Error('Expected an audio track and a blank video track');
     for (const track of stream.getTracks()) peer.addTrack(track, stream);
+    status.textContent = 'Exchanging session descriptions';
     if (caller) {
       await sendSignal(await describe(peer, await peer.createOffer()));
       await peer.setRemoteDescription(await waitForSignal('answer'));
@@ -227,7 +230,9 @@ document.querySelector('#connect').onclick = async () => {
       await peer.setRemoteDescription(await waitForSignal('offer'));
       await sendSignal(await describe(peer, await peer.createAnswer()));
     }
+    status.textContent = 'Connecting peers';
     await waitForConnection();
+    status.textContent = 'Starting remote playback';
     if (!speaker.srcObject) throw new Error('Missing remote audio track');
     await speaker.play();
     status.textContent = 'Call connected';

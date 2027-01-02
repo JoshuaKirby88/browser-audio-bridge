@@ -526,6 +526,9 @@ describe("npm-installed browser MCP", () => {
       args: [
         "--remote-debugging-port=0",
         "--auto-select-tab-capture-source-by-title=Browser call",
+        // The two participants are on the same machine, including on
+        // hosted runners where local network discovery may be unavailable.
+        "--allow-loopback-in-peer-connection",
         "--autoplay-policy=no-user-gesture-required",
       ],
     });
@@ -582,13 +585,41 @@ describe("npm-installed browser MCP", () => {
         })(),
         (async () => {
           await page.getByRole("button", { name: "Connect call" }).click();
-          const status = page.locator("#status");
-          await expect
-            .poll(() => status.textContent(), { timeout: 15_000 })
-            .not.toBe("Ready");
-          expect(await status.textContent()).toBe("Call connected");
+          await page.waitForFunction(
+            () =>
+              /^(Call connected|Fixture error)/.test(
+                document.querySelector("#status")!.textContent ?? "",
+              ),
+            undefined,
+            { timeout: 15_000 },
+          );
+          expect(await page.locator("#status").textContent()).toBe(
+            "Call connected",
+          );
         })(),
-      ]);
+      ]).catch(async (cause: unknown) => {
+        const diagnostic = await page.evaluate(() => {
+          const peer = (window as unknown as { callPeer: RTCPeerConnection })
+            .callPeer;
+          const candidates = (sdp?: string) =>
+            sdp?.match(/^a=candidate:/gm)?.length ?? 0;
+          return {
+            stage: document.querySelector("#status")?.textContent,
+            visibility: document.visibilityState,
+            connection: peer.connectionState,
+            ice: peer.iceConnectionState,
+            localCandidates: candidates(peer.localDescription?.sdp),
+            remoteCandidates: candidates(peer.remoteDescription?.sdp),
+            playback:
+              document.querySelector<HTMLAudioElement>("#remote")?.readyState,
+          };
+        });
+        const audio = await call("status", { sessionId: receiver });
+        throw new Error(
+          `WebRTC setup failed: ${JSON.stringify(diagnostic)} ${audio.isError ? JSON.stringify(audio.content) : ""}`,
+          { cause },
+        );
+      });
       for (const [source, target, wav] of [
         [caller, receiver, site.speech.prompt],
         [receiver, caller, site.speech.opening],

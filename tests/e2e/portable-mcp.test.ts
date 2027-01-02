@@ -526,9 +526,11 @@ describe("npm-installed browser MCP", () => {
       args: [
         "--remote-debugging-port=0",
         "--auto-select-tab-capture-source-by-title=Browser call",
-        // The two participants are on the same machine, including on
-        // hosted runners where local network discovery may be unavailable.
-        "--allow-loopback-in-peer-connection",
+        // Only this disposable localhost fixture browser advertises numeric
+        // ICE addresses. Hosted Macs cannot reliably resolve mDNS peers.
+        ...(process.platform === "darwin"
+          ? ["--disable-features=WebRtcHideLocalIpsWithMdns"]
+          : []),
         "--autoplay-policy=no-user-gesture-required",
       ],
     });
@@ -602,7 +604,10 @@ describe("npm-installed browser MCP", () => {
           const peer = (window as unknown as { callPeer: RTCPeerConnection })
             .callPeer;
           const candidates = (sdp?: string) =>
-            sdp?.match(/^a=candidate:/gm)?.length ?? 0;
+            sdp
+              ?.match(/^a=candidate:.*$/gm)
+              ?.map((line) => (line.includes(".local") ? "mdns" : "numeric")) ??
+            [];
           return {
             stage: document.querySelector("#status")?.textContent,
             visibility: document.visibilityState,

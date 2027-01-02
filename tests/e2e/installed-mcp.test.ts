@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { describe, expect, it } from "vitest";
+import { version } from "../../src/version.js";
 import { normalizeAudio } from "../../src/audio/codec.js";
 import { analyzeSignature } from "../../src/audio/oracle.js";
 import { durationMs, toneWav } from "../../src/audio/wav.js";
@@ -146,7 +147,7 @@ describe("npm-installed MCP in a text-only coding client", () => {
       const bin = join(root, "node_modules", ".bin", "browser-audio-bridge");
       expect(
         (await execute(bin, ["--version"], { cwd: root })).stdout.trim(),
-      ).toBe("0.2.2");
+      ).toBe(version);
       expect(
         (await execute(bin, ["install-browser", "--dry-run"], { cwd: root }))
           .stdout,
@@ -168,7 +169,7 @@ describe("npm-installed MCP in a text-only coding client", () => {
       };
       transport = new StdioClientTransport({
         command: bin,
-        args: ["mcp"],
+        args: ["mcp", "--legacy-tools"],
         cwd: root,
         env: environment,
         stderr: "pipe",

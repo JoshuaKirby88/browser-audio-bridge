@@ -1,3 +1,5 @@
+import { once } from "node:events";
+import { WebSocket } from "ws";
 import { execFile } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -39,6 +41,7 @@ function npm(args: string[], cwd: string) {
 describe("npm-installed browser MCP", () => {
   let root: string;
   let site: Awaited<ReturnType<typeof startPortableMcpSite>>;
+  const audioClient = new Client({ name: "agent", version: "1.0.0" });
   const client = new Client({ name: "portable-mcp-test", version: "1.0.0" });
 
   beforeAll(async () => {
@@ -82,12 +85,21 @@ describe("npm-installed browser MCP", () => {
     site = await startPortableMcpSite();
     const transport = new StdioClientTransport({
       command: process.execPath,
-      args: [cli, "mcp"],
+      args: [cli, "mcp", "--legacy-tools"],
       cwd: consumer,
       env: environment,
       stderr: "inherit",
     });
     await client.connect(transport);
+    await audioClient.connect(
+      new StdioClientTransport({
+        command: process.execPath,
+        args: [cli, "mcp"],
+        cwd: consumer,
+        env: environment,
+        stderr: "inherit",
+      }),
+    );
     expect(client.getServerVersion()).toMatchObject({
       name: "browser-audio-bridge",
       version: manifest.version,
@@ -101,7 +113,7 @@ describe("npm-installed browser MCP", () => {
 
   afterAll(async () => {
     try {
-      await client.close();
+      await Promise.all([client.close(), audioClient.close()]);
     } finally {
       try {
         await site?.close();
@@ -298,8 +310,193 @@ describe("npm-installed browser MCP", () => {
     }
   }, 90_000);
 
+  it("records continuous sound in a standalone tab and finalizes on disconnect", async () => {
+    const settings = {
+      url: new URL("/noise", site.url).href,
+      standalone: true,
+      artifactRoot: join(root, "artifacts"),
+    };
+    const { sessionId } = await tool("connect", settings);
+    await tool("start_recording", { sessionId });
+    const clip = await tool("listen", { sessionId, nextMs: 1900 });
+    const state = await tool("status", {
+      sessionId,
+      fromMs: clip.startMs,
+      toMs: clip.endMs,
+    });
+    const activity = state.activity as { activeMs: [number, number][] };
+    expect(
+      activity.activeMs.reduce((sum, [start, end]) => sum + end - start, 0),
+    ).toBeGreaterThan(1200);
+    const { recording } = await tool("disconnect", { sessionId });
+    const bytes = await readFile((recording as { path: string }).path);
+    expect(parseCanonicalWav(bytes).length).toBeGreaterThanOrEqual(1900 * 48);
+    const input = await tool("connect", {
+      ...settings,
+      listen: false,
+      microphone: true,
+    });
+    const mic = { sessionId: input.sessionId };
+    expect(await tool("status", mic)).toMatchObject({ listening: false });
+    expect((await call("listen", mic)).isError).toBe(true);
+    await tool("disconnect", mic);
+  }, 30000);
+
+  it("lets a harness inspect, save, stream and interrupt real tab audio through the eight public tools", async () => {
+    const tools = await audioClient.listTools();
+    expect(tools.tools).toHaveLength(8);
+    const browser = await chromium.launchPersistentContext(
+      join(root, "attached-notes"),
+      {
+        ...(process.env.BAB_BROWSER_EXECUTABLE
+          ? { executablePath: process.env.BAB_BROWSER_EXECUTABLE }
+          : { channel: process.platform === "linux" ? "chromium" : "chrome" }),
+        headless: false,
+        ignoreDefaultArgs: ["--mute-audio"],
+        args: [
+          "--remote-debugging-port=0",
+          "--auto-select-tab-capture-source-by-title=Voice notes",
+          "--autoplay-policy=no-user-gesture-required",
+        ],
+      },
+    );
+    const send = async (name: string, args: Record<string, unknown>) => {
+      const result = await audioClient.callTool({ name, arguments: args });
+      if (result.isError)
+        throw new Error(name + " failed: " + JSON.stringify(result.content));
+      return result.structuredContent as Record<string, unknown>;
+    };
+    const notes = await startPortableMcpSite();
+    let peer: WebSocket | undefined;
+    try {
+      const page = browser.pages()[0]!;
+      await page.goto(notes.url);
+      const [port, socket] = (
+        await readFile(
+          join(root, "attached-notes", "DevToolsActivePort"),
+          "utf8",
+        )
+      )
+        .trim()
+        .split("\n");
+      const target = {
+        url: page.url(),
+        browserTarget: { endpoint: `ws://127.0.0.1:${port}${socket}` },
+        artifactRoot: join(root, "artifacts"),
+      };
+      const { sessionId, live } = await send("connect", {
+        ...target,
+        live: true,
+        microphone: true,
+      });
+      const connection = { sessionId };
+      const { url, protocol } = live as { url: string; protocol: string };
+      peer = new WebSocket(url, protocol);
+      const packets: Buffer[] = [];
+      const responses: string[] = [];
+      peer.on("message", (data, binary) => {
+        if (binary) packets.push(data as Buffer);
+        else responses.push(data.toString());
+      });
+      await once(peer, "open");
+      const { startMs } = await send("start_recording", connection);
+      const play = page.getByRole("button", { name: "Play prompt" });
+      await play.click();
+      await send("listen", { ...connection, nextMs: 2400 });
+      await play.click();
+      await send("listen", { ...connection, nextMs: 1600 });
+      const status = await send("status", { ...connection, fromMs: startMs });
+      expect(status.recording).toBe(true);
+      const { activeMs } = status.activity as { activeMs: [number, number][] };
+      expect(activeMs.length).toBeGreaterThanOrEqual(2);
+      expect(activeMs.length).toBeLessThanOrEqual(12);
+      expect(
+        activeMs.some(([from], i) => i > 0 && from - activeMs[i - 1]![1] > 800),
+      ).toBe(true);
+      const saved = await send("stop_recording", connection);
+      const reread = await audioClient.callTool({
+        name: "listen",
+        arguments: {
+          ...connection,
+          fromMs: startMs,
+          toMs: saved.endMs,
+          inline: true,
+        },
+      });
+      const wav = await readFile(saved.path as string);
+      expect(reread.content).toMatchObject([
+        { type: "text" },
+        { type: "audio", mimeType: "audio/wav", data: wav.toString("base64") },
+      ]);
+      for (const pcm of [wav.subarray(44), Buffer.concat(packets)]) {
+        const midpoint = Math.floor(pcm.length / 4) * 2;
+        for (const part of [
+          pcm.subarray(0, midpoint),
+          pcm.subarray(midpoint),
+        ]) {
+          const signature = analyzeSignature(encodePcm16Wav(part), prompts[0]);
+          expect(signature.pass, JSON.stringify(signature)).toBe(true);
+        }
+      }
+      await page.getByRole("button", { name: "Connect microphone" }).click();
+      await page.getByText("Microphone connected", { exact: true }).waitFor();
+      await page.getByRole("button", { name: "Record", exact: true }).click();
+      await page.getByText("Recorder active", { exact: true }).waitFor();
+      await send("play_microphone", { ...connection, path: saved.path });
+      await send("stop_microphone", connection);
+      expect(await send("status", connection)).toMatchObject({
+        microphone: { state: "stopped" },
+      });
+      const answer = toneWav(answers[1]).subarray(44);
+      for (let offset = 0; offset < answer.length; offset += 9600)
+        peer.send(answer.subarray(offset, offset + 9600));
+      peer.send("drain");
+      await expect
+        .poll(() => responses, { timeout: 6000 })
+        .toContain("drained");
+      await page.getByRole("button", { name: "Stop" }).click();
+      await page.getByText("Saved recording 1", { exact: true }).waitFor();
+      expect(
+        analyzeSignature(encodePcm16Wav(notes.decoded.get("0")!), answers[1])
+          .pass,
+      ).toBe(true);
+      const closed = once(peer, "close");
+      await send("disconnect", connection);
+      await closed;
+      expect(page.isClosed()).toBe(false);
+      const listening = await send("connect", target);
+      expect(listening.microphone).toBe(false);
+      await expect(
+        send("play_microphone", {
+          sessionId: listening.sessionId,
+          path: saved.path,
+        }),
+      ).rejects.toThrow("disabled");
+      await page.goto("about:blank");
+      await expect
+        .poll(
+          async () =>
+            (
+              await audioClient.callTool({
+                name: "status",
+                arguments: { sessionId: listening.sessionId },
+              })
+            ).isError,
+        )
+        .toBe(true);
+    } finally {
+      peer?.terminate();
+      await Promise.all([browser.close(), notes.close()]);
+    }
+  }, 45000);
+
   it("exchanges WebRTC audio with a tab opened by its own browser harness", async () => {
-    const caller = await openSession("/call/caller");
+    const { sessionId: caller } = await tool("connect", {
+      url: new URL("/call/caller", site.url).href,
+      standalone: true,
+      microphone: true,
+      artifactRoot: join(root, "artifacts"),
+    });
     const profile = join(root, "agent-browser");
     const agentBrowser = await chromium.launchPersistentContext(profile, {
       ...(process.env.BAB_BROWSER_EXECUTABLE
@@ -330,7 +527,8 @@ describe("npm-installed browser MCP", () => {
         .trim()
         .split("\n");
       const endpoint = `ws://127.0.0.1:${port}${websocket}`;
-      ({ sessionId: receiver } = await tool("start_session", {
+      ({ sessionId: receiver } = await tool("connect", {
+        microphone: true,
         url,
         artifactRoot: join(root, "artifacts"),
         browserTarget: { endpoint },
@@ -425,7 +623,50 @@ describe("npm-installed browser MCP", () => {
         );
         expect(result.score, JSON.stringify(result)).toBeGreaterThan(0.8);
       }
-      await tool("finish_session", { sessionId: receiver });
+      // Keep both microphones live and compare the opposite peer's speech
+      // with what each tab actually rendered, including the long pause.
+      const opening = parseCanonicalWav(site.speech.opening);
+      const last = parseCanonicalWav(site.speech.finalWord);
+      const answer = pausedAnswer(opening, last);
+      const spoken = join(root, "paused.wav");
+      const question = join(root, "prompt.wav");
+      await Promise.all([
+        writeFile(spoken, answer.wav),
+        writeFile(question, site.speech.prompt),
+      ]);
+      const peers = [caller, receiver];
+      await Promise.all(
+        peers.map((sessionId) => tool("start_recording", { sessionId })),
+      );
+      await Promise.all([
+        tool("play_microphone", {
+          sessionId: caller,
+          path: question,
+          wait: true,
+        }),
+        tool("play_microphone", {
+          sessionId: receiver,
+          path: spoken,
+          wait: true,
+        }),
+      ]);
+      await tool("listen", { sessionId: caller, nextMs: 700 });
+      const recorded = await Promise.all(
+        peers.map(async (sessionId) => {
+          const clip = await tool("stop_recording", { sessionId });
+          return parseCanonicalWav(await readFile(clip.path as string));
+        }),
+      );
+      const first = matchSpeech(opening, recorded[0]!, 0, 1200);
+      expect(first.score).toBeGreaterThan(0.8);
+      const expected = first.offsetMs + answer.finalWordMs;
+      expect(
+        matchSpeech(last, recorded[0]!, expected - 180, expected + 180).score,
+      ).toBeGreaterThan(0.75);
+      expect(matchSpeech(prompt, recorded[1]!, 0, 1200).score).toBeGreaterThan(
+        0.8,
+      );
+      await tool("disconnect", { sessionId: receiver });
       receiver = undefined;
       expect(page.isClosed()).toBe(false);
       expect(await page.locator("body").getAttribute("data-owner")).toBe(

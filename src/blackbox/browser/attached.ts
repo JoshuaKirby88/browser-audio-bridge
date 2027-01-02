@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { setTimeout as delay } from "node:timers/promises";
+import { normalizeBrowserWav } from "./normalize.js";
 import type { Frame } from "playwright";
-import { parseCanonicalWav } from "../../audio/wav.js";
+import { TabResampler } from "./tab-resampler.js";
+import { tabPcmWorklet, packetLimit } from "./tab-pcm.js";
 import { errors } from "../../domain.js";
 import {
   PcmOutputRecorder,
@@ -15,18 +16,13 @@ import {
 
 type BrowserTarget = { endpoint: string; targetId?: string | undefined };
 const attached = new Set<string>();
-const pollMs = 25;
-
-type CaptureControls = {
-  start(): Promise<void>;
-  read(): { state: string; packets: string[] };
-  stop(): Promise<void>;
-};
+const creditBatch = 10;
 
 export async function attachBrowserAudio(
   target: BrowserTarget,
   url: URL,
   microphoneOrigins: readonly string[],
+  microphoneEnabled = true,
 ) {
   let endpoint: URL;
   try {
@@ -77,27 +73,54 @@ export async function attachBrowserAudio(
 
     await selected.send("Page.enable");
     await selected.send("Runtime.enable");
-    const { identifier } = await selected.send<{ identifier: string }>(
-      "Page.addScriptToEvaluateOnNewDocument",
-      {
-        source: `(${initializeVirtualMicrophone})(${JSON.stringify({ approvedOrigins: microphoneOrigins, key: micKey, borrowed: true })});`,
-        runImmediately: true,
-      },
-    );
+    const world = "browserAudio_" + randomUUID();
+    async function isolatedContext() {
+      const { frameTree } = await selected.send<{
+        frameTree: { frame: { id: string } };
+      }>("Page.getFrameTree");
+      const { executionContextId } = await selected.send<{
+        executionContextId: number;
+      }>("Page.createIsolatedWorld", {
+        frameId: frameTree.frame.id,
+        worldName: world,
+      });
+      if (
+        (await selected.evaluate("location.origin", executionContextId)) !==
+        url.origin
+      )
+        throw errors.output(
+          "the selected tab is no longer on the capture origin",
+        );
+      return executionContextId;
+    }
+    await isolatedContext();
+    const script = microphoneEnabled
+      ? await selected.send<{ identifier: string }>(
+          "Page.addScriptToEvaluateOnNewDocument",
+          {
+            source: `(${initializeVirtualMicrophone})(${JSON.stringify({ approvedOrigins: microphoneOrigins, key: micKey, borrowed: true })});`,
+            runImmediately: true,
+          },
+        )
+      : undefined;
     let closed = false;
     async function close() {
       if (closed) return;
       closed = true;
       try {
-        await selected
-          .send("Page.removeScriptToEvaluateOnNewDocument", { identifier })
-          .catch(() => {});
+        if (script)
+          await selected
+            .send("Page.removeScriptToEvaluateOnNewDocument", {
+              identifier: script.identifier,
+            })
+            .catch(() => {});
         const release = `globalThis[${JSON.stringify(micKey)}]?.release()`;
-        await Promise.all(
-          [...selected.contexts].map((id) =>
-            selected.evaluate(release, id, 2000).catch(() => {}),
-          ),
-        );
+        if (script)
+          await Promise.all(
+            [...selected.contexts].map((id) =>
+              selected.evaluate(release, id, 2000).catch(() => {}),
+            ),
+          );
         await selected.detach().catch(() => {});
       } finally {
         attached.delete(key);
@@ -125,12 +148,16 @@ export async function attachBrowserAudio(
         isUsable: () => !closed && selected.connected,
         close,
       },
-      recorder: attachedRecorder(selected, url.origin),
+      recorder: attachedRecorder(selected, url.origin, isolatedContext),
       microphone,
-      async normalize(input: Buffer) {
-        parseCanonicalWav(input);
-        return input;
-      },
+      normalize: (input: Buffer) =>
+        normalizeBrowserWav(input, async (decode, encoded) =>
+          selected.evaluate<string>(
+            `(${decode})(${JSON.stringify(encoded)})`,
+            await isolatedContext(),
+            30000,
+          ),
+        ),
     };
   } catch (cause) {
     if (reservation) attached.delete(reservation);
@@ -140,106 +167,209 @@ export async function attachBrowserAudio(
   }
 }
 
-function attachedRecorder(tab: ChromeTab, origin: string) {
+function attachedRecorder(
+  tab: ChromeTab,
+  origin: string,
+  isolatedContext: () => Promise<number>,
+) {
   const key = "browserCapture_" + randomUUID();
   const scope = `globalThis[${JSON.stringify(key)}]`;
-  let active = false;
+  const binding = key + "_packet";
+  let contextId: number | undefined;
+  let lastPacketAt = 0;
+  let unacknowledged = 0;
+  let converter: TabResampler | undefined;
+  let watchdog: NodeJS.Timeout | undefined;
   let closed = false;
   let failure: Error | undefined;
-  let pump: Promise<void> | undefined;
+  let onLost: (() => void) | undefined;
+  let preparing: Promise<void> | undefined;
   const pcm = new PcmOutputRecorder(() => {
     if (failure) throw failure;
   });
-  const read = () =>
-    tab.evaluate<ReturnType<CaptureControls["read"]> | undefined>(
-      `${scope}?.read()`,
-    );
-  function append(packets: string[]) {
-    for (const packet of packets) pcm.append(Buffer.from(packet, "base64"));
+
+  function lost(reason: unknown) {
+    if (closed || failure) return;
+    failure = errors.output("Chrome tab audio capture stopped", {
+      cause: String(reason),
+    });
+    clearInterval(watchdog);
+    onLost?.();
+  }
+
+  // Chrome pushes packets from a private execution context. The page cannot
+  // supply synthetic packets by invoking the binding in its own main world.
+  tab.onEvent = ({ method, params }) => {
+    if (closed || failure) return;
+    if (
+      method === "Target.detachedFromTarget" ||
+      method === "Inspector.targetCrashed"
+    )
+      return lost("the attached tab closed");
+    if (method === "Page.frameNavigated") {
+      const frame = params?.frame as {
+        parentId?: string;
+        securityOrigin?: string;
+      };
+      if (!frame.parentId && frame.securityOrigin !== origin)
+        return lost("the tab left the authorized site");
+    }
+    if (contextId === undefined) return;
+    if (
+      method === "Runtime.executionContextsCleared" ||
+      (method === "Runtime.executionContextDestroyed" &&
+        params?.executionContextId === contextId)
+    )
+      return lost("Chrome tab sharing ended on navigation");
+    if (
+      method !== "Runtime.bindingCalled" ||
+      params?.name !== binding ||
+      params.executionContextId !== contextId
+    )
+      return;
+    const packet = params.payload;
+    if (typeof packet !== "string" || !packet)
+      return lost("Chrome tab sharing ended or overflowed");
+    const separator = packet.indexOf(":");
+    const rate = Number(packet.slice(0, separator));
+    if (
+      !Number.isInteger(rate) ||
+      rate < 8000 ||
+      rate > 192000 ||
+      separator < 1 ||
+      packet.length > 50000
+    )
+      return lost("invalid Chrome audio packet");
+    const bytes = Buffer.from(packet.slice(separator + 1), "base64");
+    if (!bytes.length || bytes.length % 2)
+      return lost("unaligned Chrome audio samples");
+    converter ??= new TabResampler(rate);
+    if (converter.rate !== rate)
+      return lost("Chrome changed the tab sample rate");
+    pcm.append(converter.convert(bytes));
+    lastPacketAt = performance.now();
+    // Return credits only after Node received the bytes, bounding the backlog
+    // even when a busy tab or the debugger temporarily stops responding.
+    if (++unacknowledged === creditBatch) {
+      unacknowledged = 0;
+      void tab
+        .evaluate(`${scope}?.ack(${creditBatch})`, contextId, 5000)
+        .catch(lost);
+    }
+  };
+
+  async function stopSharing() {
+    clearInterval(watchdog);
+    watchdog = undefined;
+    const id = contextId;
+    contextId = undefined;
+    if (id === undefined) return;
+    await tab.evaluate(`${scope}?.stop()`, id, 2000).catch(() => {});
+    await tab
+      .send("Runtime.removeBinding", { name: binding }, 2000)
+      .catch(() => {});
   }
 
   async function start(timeoutMs: number) {
-    if (closed || (await tab.evaluate("location.origin")) !== origin)
-      throw errors.output(
-        "the selected tab is no longer on the capture origin",
+    if (closed) throw errors.closed("attached capture closed");
+    if (failure) throw failure;
+    if (watchdog) return;
+    const id = await isolatedContext();
+    if (closed) throw errors.closed("attached capture closed");
+    contextId = id;
+    try {
+      await tab.send("Runtime.addBinding", {
+        name: binding,
+        executionContextId: id,
+      });
+      await tab.send("Page.bringToFront");
+      if (closed) throw errors.closed("attached capture closed");
+      const params = {
+        key,
+        binding,
+        origin,
+        worklet: tabPcmWorklet,
+        packetLimit,
+      };
+      // The user still chooses the tab and grants audio in Chrome's picker.
+      const response = await tab.send<{
+        exceptionDetails?: {
+          text: string;
+          exception?: { description?: string };
+        };
+      }>(
+        "Runtime.evaluate",
+        {
+          expression: `(${installCapture})(${JSON.stringify(params)})`,
+          contextId: id,
+          userGesture: true,
+          awaitPromise: true,
+          returnByValue: true,
+        },
+        timeoutMs,
       );
-    if (active && !failure) return;
-    if (failure) {
-      await pump;
-      active = false;
-      failure = undefined;
-    }
-    await tab.evaluate(
-      `(${installCapture})(${JSON.stringify({ key, origin })})`,
-    );
-    if (closed) throw errors.closed("attached capture closed");
-    await tab.send("Page.bringToFront");
-    if (closed) throw errors.closed("attached capture closed");
-    // Chrome still presents its native chooser. This starts the request in the authorized tab.
-    await tab.send("Runtime.evaluate", {
-      expression: `void ${scope}.start()`,
-      userGesture: true,
-    });
-    const end = performance.now() + timeoutMs;
-    let frames = 0;
-    while (!closed && performance.now() < end) {
-      const state = await read();
-      if (!state || state.state === "closed") break;
-      if (state.state === "running") {
-        append(state.packets);
-        frames += state.packets.length;
-        if (frames < 2) {
-          await delay(pollMs);
-          continue;
-        }
-        active = true;
-        pump = (async () => {
-          while (!closed) {
-            const batch = await read();
-            if (!batch || batch.state !== "running")
-              throw errors.output("Chrome tab audio sharing ended");
-            append(batch.packets);
-            await delay(pollMs, undefined, { ref: false });
-          }
-        })().catch((cause: unknown) => {
-          if (!closed)
-            failure = errors.output("Chrome tab audio capture stopped", {
-              cause: String(cause),
-            });
-        });
-        return;
-      }
-      if (state.state !== "pending" && state.state !== "ready")
-        throw errors.output(
-          "Chrome could not share audio from the selected tab",
-          { cause: state.state, retryable: true },
+      if (response.exceptionDetails)
+        throw new Error(
+          response.exceptionDetails.exception?.description ??
+            response.exceptionDetails.text,
         );
-      await delay(pollMs);
+      if (closed) throw errors.closed("attached capture closed");
+      if (failure) throw failure;
+      lastPacketAt = performance.now();
+      watchdog = setInterval(() => {
+        if (performance.now() - lastPacketAt > 5000)
+          lost("the Chrome audio stream stopped delivering samples");
+      }, 1000).unref();
+    } catch (cause) {
+      await stopSharing();
+      throw errors.output(
+        "Chrome could not share audio from the selected tab",
+        {
+          cause: String(cause),
+          retryable: !failure,
+        },
+      );
     }
-    throw errors.output(
-      "select the connected Chrome tab and enable tab audio in Chrome’s sharing prompt",
-      { retryable: true },
-    );
   }
+
   return {
-    prepare: start,
+    prepare(timeoutMs: number) {
+      preparing ??= start(timeoutMs).finally(() => {
+        preparing = undefined;
+      });
+      return preparing;
+    },
+    timeline: pcm.timeline,
+    onLost(callback: () => void) {
+      onLost = callback;
+      if (failure || !tab.connected) callback();
+    },
     capture: (options: PcmCaptureOptions) => pcm.capture(options),
     async close() {
       if (closed) return;
       closed = true;
-      await pcm.close();
-      await pump;
-      await tab.evaluate(`${scope}?.stop()`, undefined, 2000).catch(() => {});
+      delete tab.onEvent;
+      await Promise.all([pcm.close(), stopSharing()]);
     },
   };
 }
 
-function installCapture({ key, origin }: { key: string; origin: string }) {
-  const scope = globalThis as unknown as Record<
-    string,
-    CaptureControls | undefined
-  >;
-  if (scope[key]) return;
+// Serialized into a separate Chrome execution world in the selected tab.
+async function installCapture({
+  key,
+  binding,
+  origin,
+  worklet,
+  packetLimit,
+}: {
+  key: string;
+  binding: string;
+  origin: string;
+  worklet: string;
+  packetLimit: number;
+}) {
+  const scope = globalThis as unknown as Record<string, unknown>;
+  const send = scope[binding] as (packet: string) => void;
   type Handle = { handle: string; origin?: string };
   const devices = navigator.mediaDevices as MediaDevices & {
     setCaptureHandleConfig(config: {
@@ -250,97 +380,170 @@ function installCapture({ key, origin }: { key: string; origin: string }) {
   };
   let stream: MediaStream | undefined;
   let clock: AudioContext | undefined;
-  let state = "ready";
-  const packets: string[] = [];
+  let processor: AudioWorkletNode | undefined;
+  let reader: ReadableStreamDefaultReader<AudioData> | undefined;
+  let closed = false;
   const stop = async () => {
-    state = "closed";
+    if (closed) return;
+    closed = true;
+    resolveReady();
     stream?.getTracks().forEach((track) => track.stop());
-    if (clock?.state !== "closed") await clock?.close();
-    devices.setCaptureHandleConfig?.({ handle: "", permittedOrigins: [] });
-    packets.length = 0;
+    processor?.port.close();
+    void reader?.cancel().catch(() => {});
     delete scope[key];
+    await clock?.close();
+    devices.setCaptureHandleConfig?.({ handle: "", permittedOrigins: [] });
   };
+  function fail() {
+    if (closed) return;
+    void stop().catch(() => {});
+    send("");
+  }
+  let credits = packetLimit;
   scope[key] = {
-    async start() {
-      if (state === "running" || state === "pending" || state === "closed")
-        return;
-      state = "pending";
-      try {
-        if (location.origin !== origin || !devices.setCaptureHandleConfig)
-          throw new Error(
-            "This Chrome tab does not support verifiable self-capture",
-          );
-        devices.setCaptureHandleConfig({
-          handle: key,
-          exposeOrigin: true,
-          permittedOrigins: [origin],
-        });
-        const shared = await devices.getDisplayMedia({
-          video: { displaySurface: "browser" },
-          audio: { restrictOwnAudio: false, echoCancellation: false },
-          preferCurrentTab: true,
-          selfBrowserSurface: "include",
-          surfaceSwitching: "exclude",
-          systemAudio: "exclude",
-          monitorTypeSurfaces: "exclude",
-        } as DisplayMediaStreamOptions);
-        if ((state as string) === "closed") {
-          shared.getTracks().forEach((track) => track.stop());
-          return;
-        }
-        stream = shared;
-        const video = shared.getVideoTracks()[0] as MediaStreamTrack & {
-          getCaptureHandle?(): Handle | null;
-        };
-        const handle = video?.getCaptureHandle?.();
-        if (
-          handle?.handle !== key ||
-          handle.origin !== origin ||
-          !shared.getAudioTracks().length
-        )
-          throw new Error("Choose this Chrome tab with tab audio enabled");
-        clock = new AudioContext({
-          sampleRate: 48_000,
-          sinkId: { type: "none" },
-        } as AudioContextOptions);
-        const sink = clock.createScriptProcessor(2048, 1, 1);
-        sink.onaudioprocess = ({ inputBuffer }) => {
-          const pcm = new Int16Array(inputBuffer.length);
-          const samples = inputBuffer.getChannelData(0);
-          for (let i = 0; i < pcm.length; i++)
-            pcm[i] = Math.round(
-              Math.max(-32768, Math.min(32767, samples[i]! * 32768)),
-            );
-          if (packets.length < 100)
-            packets.push(
-              btoa(String.fromCharCode(...new Uint8Array(pcm.buffer))),
-            );
-          else void stop().catch(() => {});
-        };
-        clock.createMediaStreamSource(shared).connect(sink);
-        // Keep a continuous PCM clock even when Chromium withholds silent input frames.
-        const silence = clock.createConstantSource();
-        silence.offset.value = 0;
-        silence.connect(sink);
-        silence.start();
-        sink.connect(clock.destination);
-        await clock.resume();
-        state = "running";
-        shared.getAudioTracks()[0]!.addEventListener(
-          "ended",
-          () => {
-            void stop().catch(() => {});
-          },
-          { once: true },
-        );
-      } catch (error) {
-        if ((state as string) === "closed") return;
-        stream?.getTracks().forEach((track) => track.stop());
-        await clock?.close().catch(() => {});
-        state = String(error);
-      }
-    },
-    read: () => ({ state, packets: packets.splice(0) }),
     stop,
+    ack(count: number) {
+      if (processor) processor.port.postMessage(count);
+      else credits += count;
+    },
   };
+  let resolveReady!: () => void;
+  const ready = new Promise<void>((resolve) => {
+    resolveReady = resolve;
+  });
+  const packet = (data: ArrayBuffer, rate = 48000) => {
+    send(rate + ":" + btoa(String.fromCharCode(...new Uint8Array(data))));
+    resolveReady();
+  };
+
+  // Read the tab's own packets, including silence. A second live audio
+  // clock would have to insert/drop samples whenever the two clocks drift.
+  type Source = {
+    readable: ReadableStream<AudioData>;
+    discardedFrames?: number;
+  };
+  async function readTrack(source: Source) {
+    reader = source.readable.getReader();
+    while (!closed) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      try {
+        if (source.discardedFrames || !credits || value.numberOfFrames > 16384)
+          throw new Error("Chrome tab capture overflow");
+        const channels = value.numberOfChannels;
+        const samples = new Int16Array(value.numberOfFrames * channels);
+        value.copyTo(samples, { format: "s16", planeIndex: 0 });
+        const mono = new Int16Array(value.numberOfFrames);
+        for (let i = 0; i < mono.length; i++) {
+          let sum = 0;
+          for (let channel = 0; channel < channels; channel++)
+            sum += samples[i * channels + channel]!;
+          mono[i] = Math.round(sum / channels);
+        }
+        credits--;
+        packet(mono.buffer, value.sampleRate);
+      } finally {
+        value.close();
+      }
+    }
+    fail();
+  }
+
+  try {
+    if (location.origin !== origin || !devices.setCaptureHandleConfig)
+      throw new Error(
+        "This Chrome tab does not support verifiable self-capture",
+      );
+    devices.setCaptureHandleConfig({
+      handle: key,
+      exposeOrigin: true,
+      permittedOrigins: [origin],
+    });
+    const shared = await devices.getDisplayMedia({
+      video: { displaySurface: "browser", frameRate: { max: 1 } },
+      audio: { restrictOwnAudio: false, echoCancellation: false },
+      preferCurrentTab: true,
+      selfBrowserSurface: "include",
+      surfaceSwitching: "exclude",
+      systemAudio: "exclude",
+      monitorTypeSurfaces: "exclude",
+    } as DisplayMediaStreamOptions);
+    if (closed) {
+      shared.getTracks().forEach((track) => track.stop());
+      return;
+    }
+    stream = shared;
+    const video = shared.getVideoTracks()[0] as MediaStreamTrack & {
+      getCaptureHandle?(): Handle | null;
+    };
+    const handle = video?.getCaptureHandle?.();
+    if (
+      handle?.handle !== key ||
+      handle.origin !== origin ||
+      !shared.getAudioTracks().length
+    )
+      throw new Error("Choose this Chrome tab with tab audio enabled");
+    for (const track of shared.getTracks())
+      track.addEventListener("ended", fail, { once: true });
+    const { MediaStreamTrackProcessor } = globalThis as unknown as {
+      MediaStreamTrackProcessor?: new (options: {
+        track: MediaStreamTrack;
+        maxBufferSize: number;
+      }) => Source;
+    };
+    let source: Source | undefined;
+    if (MediaStreamTrackProcessor) {
+      try {
+        source = new MediaStreamTrackProcessor({
+          track: shared.getAudioTracks()[0]!,
+          maxBufferSize: packetLimit,
+        });
+      } catch {
+        // Some browsers expose the processor only for video tracks.
+      }
+    }
+    if (source) {
+      void readTrack(source).catch(fail);
+      await ready;
+      if (closed) throw new Error("Chrome could not read shared tab audio");
+      return;
+    }
+    // Use the same low-latency playback clock as the virtual microphone.
+    clock = new AudioContext({ sampleRate: 48000, latencyHint: "interactive" });
+    const input = clock.createMediaStreamSource(shared);
+    const silence = clock.createConstantSource();
+    silence.offset.value = 0;
+    silence.start();
+    const url = URL.createObjectURL(
+      new Blob([worklet], { type: "text/javascript" }),
+    );
+    try {
+      await clock.audioWorklet.addModule(url);
+      if (closed) return;
+      processor = new AudioWorkletNode(clock, "tab-pcm", {
+        numberOfInputs: 2,
+        outputChannelCount: [1],
+        channelCount: 1,
+        channelCountMode: "explicit",
+        channelInterpretation: "speakers",
+      });
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+    processor.addEventListener("processorerror", fail);
+    processor.port.onmessage = ({ data }) => {
+      if (closed) return;
+      if (!(data instanceof ArrayBuffer)) return fail();
+      packet(data);
+    };
+    input.connect(processor);
+    silence.connect(processor, 0, 1);
+    // The worklet leaves the output silent while following the playback clock.
+    processor.connect(clock.destination);
+    await Promise.all([clock.resume(), ready]);
+    if (closed) throw new Error("the browser audio stream ended");
+  } catch (error) {
+    await stop();
+    throw error;
+  }
 }

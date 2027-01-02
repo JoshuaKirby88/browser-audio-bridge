@@ -28,7 +28,7 @@ jobs:
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: pnpm format:check && pnpm lint && pnpm typecheck
       - run: node dist/cli.js doctor --loopback
-      - run: xvfb-run -a pnpm exec vitest run tests/e2e/portable-mcp.test.ts
+      - run: xvfb-run -a pnpm exec vitest run tests/e2e/portable-mcp.test.ts tests/e2e/browser-microphone.test.ts
       - run: pnpm test && pnpm test:e2e && pnpm test:e2e:controlled-regressions
       - run: npm pack --dry-run
 
@@ -48,7 +48,7 @@ jobs:
       - uses: pnpm/action-setup@v4
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
-      - run: pnpm exec vitest run tests/e2e/portable-mcp.test.ts
+      - run: pnpm exec vitest run tests/e2e/portable-mcp.test.ts tests/e2e/browser-microphone.test.ts
       - name: Test the Windows system browser (Edge)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -59,4 +59,4 @@ jobs:
             Select-Object -First 1
           if (-not $edge) { throw 'Microsoft Edge is missing from the Windows runner' }
           $env:BAB_BROWSER_EXECUTABLE = $edge
-          pnpm exec vitest run tests/e2e/portable-mcp.test.ts
+          pnpm exec vitest run tests/e2e/portable-mcp.test.ts tests/e2e/browser-microphone.test.ts

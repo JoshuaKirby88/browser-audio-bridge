@@ -1,6 +1,91 @@
-# CLI, NDJSON, and MCP
+# Browser Audio Bridge
 
-Black-box mode is the default. The target is not modified and must already be running unless the scenario explicitly names the packaged fixture.
+Use your usual browser tools to open and operate a site. Run the [MCP server](install.md#connect-an-mcp-client) alongside them on the same machine as Chromium. The server exposes eight audio tools.
+
+## Attach audio to an open tab
+
+Call `connect` with the exact URL and local Chrome DevTools WebSocket endpoint from your harness. Include `browserTarget.targetId` if multiple tabs have the same URL. The harness must expose this connection. A screenshot or URL alone cannot identify and control the tab.
+
+```json
+{
+  "url": "https://example.com/voice-inbox",
+  "browserTarget": {
+    "endpoint": "ws://127.0.0.1:9222/devtools/browser/example-id"
+  },
+  "microphone": true
+}
+```
+
+Chrome prompts you to share the tab. Choose the connected tab with **Share tab audio** enabled. The bridge checks the selected tab and uses only its audio. `connect` returns a `sessionId` once audio starts. Include it in every subsequent request. Use `timeoutMs` to adjust the 30-second sharing deadline.
+
+Listening is enabled by default. The virtual microphone is opt-in. Connect with `microphone: true` before the site requests a microphone. For input alone, also set `listen: false` to skip tab sharing. In Chrome, the bridge supplies a synthetic MediaStream through the page's microphone request. The site still runs its recorder, effects and call code. Sites that already opened their microphone or cached the original browser method may need to reopen the device or reconnect before initializing media. Combined camera requests receive a blank track.
+
+## Find and listen to sounds
+
+`status` returns the available time interval, recording and microphone state, and a compact activity map. For example, this tab played two sounds with a three-second gap.
+
+```json
+{
+  "startMs": 0,
+  "endMs": 6000,
+  "recording": false,
+  "microphone": { "state": "disabled" },
+  "activity": {
+    "fromMs": 0,
+    "toMs": 6000,
+    "thresholdDb": -50,
+    "resolutionMs": 10,
+    "activeMs": [
+      [200, 1100],
+      [4100, 5300]
+    ]
+  }
+}
+```
+
+Times are milliseconds on the session audio clock. Each pair includes the start and excludes the end. A time bucket counts as active if any sample reaches the peak threshold, measured in decibels relative to full scale. The rest is quiet at that threshold. Background noise can register as activity. Pass `thresholdDb` (−100 to 0) to change sensitivity. The map starts at 10 ms resolution and widens buckets to fit at most 12 ranges. Request a narrower `fromMs` and `toMs` to zoom in. These settings only affect the map.
+
+Call `listen` with one selection per request.
+
+| Arguments besides sessionId     | Result                                                               |
+| ------------------------------- | -------------------------------------------------------------------- |
+| `{"fromMs":4100,"toMs":5300}`   | The second sound                                                     |
+| `{"lastMs":10000}`              | The latest ten seconds, or all available since connection if shorter |
+| `{"fromMs":5300,"waitMs":2000}` | Everything since 5300 ms, waiting up to two seconds if needed        |
+| `{"nextMs":3000}`               | The next three seconds including quiet sections                      |
+
+The default is the last five seconds. Reads return `path`, `artifactId`, `startMs`, `endMs` and `durationMs`. Use `endMs` as the next `fromMs` for continuous coverage. Reads can overlap or repeat. The bridge keeps 130 seconds in memory and reports expired ranges. Upcoming reads support up to 120 seconds. An explicit `waitMs` bounds the wait for a future interval.
+
+Add `inline: true` for an MCP audio block up to ten seconds long. The client and model must support audio input. Any agent with filesystem access can use the WAV with its own tools.
+
+## Record and play
+
+- `start_recording` saves tab playback to disk until `stop_recording` finalizes the WAV and returns its path and times. Long recordings continue past the in-memory history, up to the WAV size limit of about 12 hours. If you disconnect first, the response includes the finalized recording.
+- `play_microphone` accepts an absolute WAV `path` or a session `artifactId`. Open the site's recorder first. Playback starts asynchronously. Inspect `status` for completion or use `wait: true`. The website decides what it saves. Play it back through the tab to verify.
+- `stop_microphone` interrupts playback and clears queued microphone audio. Listening continues during playback and after interruption.
+- `disconnect` releases the audio routes and leaves your attached tab open. Ending the share, replacing the page document or leaving the authorized origin can end the session. Reconnect to resume.
+
+## Live audio for harnesses
+
+Pass `live: true` to `connect`. The returned `live` object contains a loopback WebSocket URL and a session-specific subprotocol. Keep both private. Connect from a local process using a WebSocket client such as Node's `ws` package. One peer can connect at a time. Browser-origin connections are rejected.
+
+```js
+import WebSocket from "ws";
+
+const socket = new WebSocket(live.url, live.protocol);
+socket.on("message", (data, binary) => {
+  if (binary) consumeTabAudio(data);
+  else console.log(data.toString());
+});
+```
+
+Both directions carry raw mono 48 kHz signed 16-bit little-endian PCM. Each binary message from the bridge contains tab output. Send binary PCM in the other direction while the site has its microphone open. Pace input in real time, ideally in 20 ms packets (1,920 bytes). Each message can carry up to one second. Overloaded queues close the connection explicitly.
+
+Send the text `drain` to finish queued playback and receive `drained`, or `stop` to discard it and receive `stopped`. Disconnecting the socket stops live input. MCP reads and recording continue. The harness decides how to deliver observations, wake a model and handle interruptions. The server never chooses a speech provider or decides when someone has finished speaking.
+
+## Compatibility
+
+For an isolated browser use `connect` with `standalone: true` and a URL in place of `browserTarget`. Chromium loads a bundled tab capture extension in a private profile. Disconnect closes that browser. Run `mcp --legacy-tools` to also advertise page controls and the earlier capture tools described below. Existing clients can still call their original methods. Legacy silence settings apply only to those older capture methods.
 
 ## Batch CLI
 
@@ -30,7 +115,7 @@ browser-audio-bridge session --stdio
 One JSON result is emitted per line and diagnostics stay on stderr. Audio tools return session artifact IDs and local WAV paths.
 The browser backend feeds audio to a virtual microphone inside Chromium. The PulseAudio backend invokes `paplay --device=<private sink> --latency-msec=50 <canonical WAV path>` and waits for it to exit. The bridge checks that the decoded WAV fits the playback deadline and the 120-second clip limit before playing it.
 
-## MCP
+## Legacy MCP
 
 See the [installation guide](install.md#connect-an-mcp-client) to connect a stdio client. The server advertises the input schema for each tool.
 
@@ -43,23 +128,6 @@ See the [installation guide](install.md#connect-an-mcp-client) to connect a stdi
 All waits are bounded. Locator ambiguity and absence are explicit errors. Failed Pulse preflight never falls back to fake media, Web Audio injection, HTTP audio capture, or controlled mode.
 
 For legacy cooperative sessions, explicitly pass `--mode controlled`; that server registers only the legacy vocabulary.
-
-### Attach audio to an open tab
-
-Pass the exact current tab URL and the local Chrome DevTools WebSocket address provided by your browser harness. If two tabs share the same URL, also pass that tab’s Chrome `targetId` inside `browserTarget`.
-
-```json
-{
-  "url": "https://example.com/voice-inbox",
-  "browserTarget": {
-    "endpoint": "ws://127.0.0.1:9222/devtools/browser/example-id"
-  }
-}
-```
-
-Sign-in, navigation, and tab ownership stay with your browser harness. Attach before the site opens its microphone. If the site has already initialized its media, reload the same tab through your browser tools after attaching. The virtual microphone supplies a blank camera track if the site asks for microphone and camera together.
-
-The first `start_capture` opens Chrome’s sharing prompt. Select the current tab with tab audio enabled. The tool returns an operation ID once audio is ready to capture. `timeoutMs` applies to the sharing step and then to the audio wait. Later captures can reuse the same permission until sharing stops. `inject_microphone_audio` accepts mono 48 kHz PCM16 WAVs in attached tabs. `finish_session` releases capture and disconnects the audio tools from the tab.
 
 The ordinary demo site is also an importable Node fixture. `import { startSpeakingFixture } from "browser-audio-bridge/fixture"` returns an isolated controller with `url`, `getUploads()`, and `close()`. Upload bytes remain in process memory and black-box browser requests to `/uploaded/*` always return 404.
 

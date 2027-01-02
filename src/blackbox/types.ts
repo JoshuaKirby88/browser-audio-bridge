@@ -105,6 +105,8 @@ export type PageCondition = typeof BlackboxPageConditionEffectSchema.Encoded;
 export const BlackboxStartSessionEffectSchema = Schema.Struct({
   url: HttpUrl,
   artifactRoot: AbsolutePath,
+  listenEnabled: Schema.optional(Schema.Boolean),
+  microphoneEnabled: Schema.optional(Schema.Boolean),
   audioBackend: Schema.optional(Schema.Literal("pulse", "browser")),
   browserTarget: Schema.optional(
     Schema.Struct({

@@ -1,6 +1,6 @@
 # Artifacts, reports, security, and retention
 
-Each black-box run creates `<artifact-root>/<session-id>` with mode `0700`. Files are written through same-directory exclusive temporary files, synced, content-addressed with SHA-256, linked atomically, and set to `0600`. Existing content is never overwritten. The recorder keeps up to 130 seconds of recent PCM in memory. Only requested clips are saved.
+Each black-box run creates `<artifact-root>/<session-id>` with mode `0700`. Requested clips are written through same-directory exclusive temporary files, synced, content-addressed with SHA-256, linked atomically, and set to `0600`. Existing content is never overwritten. The recorder keeps up to 130 seconds of recent PCM in memory. Explicit long recordings stream to private temporary files, then finalize under a unique WAV filename. Disconnect finalizes any recording still in progress. Live audio stays in memory unless a client saves it or requests recording. The live socket binds to loopback only and requires the session-specific subprotocol.
 
 Reports contain harness-generated operation IDs, strictly ordered monotonic events, artifact references and hashes, redacted browser diagnostics, accessible observations, rendered-output offsets, and complete microphone subprocess exit evidence. They do not embed audio, request bodies, credentials, or unsupported claims about questions, answers, uploads, or correctness. The target's POST bodies remain outside the harness; the fixture's in-memory upload map exists only as an E2E oracle and is never browser-readable.
 

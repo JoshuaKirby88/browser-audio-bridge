@@ -4,6 +4,8 @@ import { isAbsolute, join } from "node:path";
 import { Schema } from "effect";
 import {
   errors,
+  AbsolutePath,
+  ArtifactId,
   SessionId,
   OperationId,
   type HarnessError,
@@ -26,6 +28,7 @@ import {
   BlackboxSessionStartedEffectSchema,
   BlackboxStartSessionEffectSchema,
   TimeoutMs,
+  ClipDurationMs,
   decodeBlackboxExternal,
 } from "./types.js";
 import { asId } from "../domain.js";
@@ -67,7 +70,54 @@ const startEnvelope = Schema.Struct({
   artifactRoot: Schema.optional(ArtifactRoot),
 });
 
+const position = Schema.Number.pipe(
+  Schema.int(),
+  Schema.between(0, Number.MAX_SAFE_INTEGER),
+);
+const range = {
+  sessionId: SessionId,
+  fromMs: Schema.optional(position),
+  toMs: Schema.optional(position),
+};
+const connectEnvelope = Schema.Struct({
+  url: startFields.url,
+  browserTarget: startFields.browserTarget,
+  standalone: Schema.optional(Schema.Boolean),
+  listen: Schema.optional(Schema.Boolean),
+  microphone: Schema.optional(Schema.Boolean),
+  live: Schema.optional(Schema.Boolean),
+  timeoutMs: startFields.timeoutMs,
+  artifactRoot: Schema.optional(ArtifactRoot),
+});
+export const AudioToolSchemas = {
+  connect: connectEnvelope,
+  status: Schema.Struct({
+    ...range,
+    thresholdDb: Schema.optional(Schema.Number.pipe(Schema.between(-100, 0))),
+  }),
+  listen: Schema.Struct({
+    ...range,
+    lastMs: Schema.optional(
+      Schema.Number.pipe(Schema.int(), Schema.between(1, 130000)),
+    ),
+    nextMs: Schema.optional(ClipDurationMs),
+    waitMs: Schema.optional(TimeoutMs),
+    inline: Schema.optional(Schema.Boolean),
+  }),
+  start_recording: sessionReference,
+  stop_recording: sessionReference,
+  play_microphone: Schema.Struct({
+    sessionId: SessionId,
+    path: Schema.optional(AbsolutePath),
+    artifactId: Schema.optional(ArtifactId),
+    wait: Schema.optional(Schema.Boolean),
+  }),
+  stop_microphone: sessionReference,
+  disconnect: sessionReference,
+};
+
 export const BlackboxToolInputSchemas = {
+  ...AudioToolSchemas,
   start_session: startEnvelope,
   observe_page: observationEnvelope,
   act_on_page: actionEnvelope,
@@ -79,6 +129,14 @@ export const BlackboxToolInputSchemas = {
   finish_session: sessionReference,
 } as const;
 export const BlackboxCommandEffectSchema = Schema.Union(
+  command("connect", connectEnvelope),
+  command("status", AudioToolSchemas.status),
+  command("listen", AudioToolSchemas.listen),
+  command("start_recording", sessionReference),
+  command("stop_recording", sessionReference),
+  command("play_microphone", AudioToolSchemas.play_microphone),
+  command("stop_microphone", sessionReference),
+  command("disconnect", sessionReference),
   command("start", startEnvelope),
   command("start_session", startEnvelope),
   command("observe", observationEnvelope),
@@ -164,6 +222,61 @@ export class BlackboxSessionDispatcher {
     requestSignal?: AbortSignal,
   ): Promise<unknown> {
     switch (command.method) {
+      case "connect": {
+        const {
+          listen = true,
+          microphone = false,
+          live = false,
+          standalone = false,
+          ...target
+        } = command.params;
+        if (!!target.browserTarget === standalone)
+          throw errors.invalid(
+            "supply browserTarget for an open tab or explicitly request standalone mode",
+          );
+        if (!listen && !microphone)
+          throw errors.invalid("enable listening or microphone input");
+        const operation = this.start(
+          {
+            ...target,
+            audioBackend: "browser",
+            listenEnabled: listen,
+            microphoneEnabled: microphone,
+          },
+          requestSignal,
+          { listen, live },
+        );
+        this.pendingStarts.add(operation);
+        try {
+          return await operation;
+        } finally {
+          this.pendingStarts.delete(operation);
+        }
+      }
+      case "status":
+        return this.get(command.params.sessionId).audio.status(command.params);
+      case "listen":
+        return this.get(command.params.sessionId).audio.listen(
+          command.params,
+          command.params.inline ?? false,
+          requestSignal,
+        );
+      case "start_recording":
+        return this.get(command.params.sessionId).audio.startRecording();
+      case "stop_recording":
+        return this.get(command.params.sessionId).audio.stopRecording();
+      case "play_microphone": {
+        const { sessionId, wait, path, artifactId } = command.params;
+        if (!!path === !!artifactId)
+          throw errors.invalid("provide exactly one of path or artifactId");
+        return this.get(sessionId).audio.play(
+          { path, artifactId, prerollMs: 40, timeoutMs: 123000 },
+          wait ?? false,
+          requestSignal,
+        );
+      }
+      case "stop_microphone":
+        return this.get(command.params.sessionId).audio.stop();
       case "start":
       case "start_session": {
         const operation = this.start(command.params, requestSignal);
@@ -268,12 +381,19 @@ export class BlackboxSessionDispatcher {
             ),
           ),
         );
+      case "disconnect":
       case "finish":
       case "finish_session": {
         const session = this.get(command.params.sessionId);
+        const recording =
+          command.method === "disconnect"
+            ? await session.audio.finalizeRecording()
+            : undefined;
         const report = await runBlackboxEffect(session.finish());
         this.sessions.delete(session.id);
         this.captures.delete(session.id);
+        if (command.method === "disconnect")
+          return { disconnected: true, ...(recording ? { recording } : {}) };
         return validateOutput("finish_session", report);
       }
     }
@@ -281,6 +401,7 @@ export class BlackboxSessionDispatcher {
   private async start(
     params: typeof startEnvelope.Type,
     requestSignal?: AbortSignal,
+    audio?: { listen: boolean; live: boolean },
   ) {
     const signal = requestSignal
       ? AbortSignal.any([requestSignal, this.shutdown.signal])
@@ -305,6 +426,29 @@ export class BlackboxSessionDispatcher {
       if (signal.aborted) {
         await session.cancel(cancelled());
         throw cancelled();
+      }
+      if (audio) {
+        cancel = (reason) => session.cancel(reason);
+        const lost = () => {
+          this.sessions.delete(session.id);
+          this.captures.delete(session.id);
+          void session
+            .cancel(errors.closed("tab audio connection ended"))
+            .catch(() => {});
+        };
+        try {
+          const connected = await session.connectAudio(
+            audio.listen,
+            audio.live,
+            lost,
+          );
+          if (signal.aborted || session.isClosed) throw cancelled();
+          this.sessions.set(session.id, session);
+          return connected;
+        } catch (cause) {
+          await session.cancel(cause);
+          throw cause;
+        }
       }
       this.sessions.set(session.id, session);
       return validateOutput("start_session", { sessionId: session.id });

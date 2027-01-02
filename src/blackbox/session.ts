@@ -18,6 +18,8 @@ import type { PulseRoutes } from "./pulse/router.js";
 import type { RenderedOutputRecorder } from "./output-capture/capture.js";
 import type { SessionMicrophonePlayback } from "./microphone/playback.js";
 import type { BlackboxBrowser } from "./browser/controller.js";
+import { AudioConnection } from "./audio-connection.js";
+import type { BrowserMicrophone } from "./browser/virtual-microphone.js";
 import { useBrowserAudio } from "./browser/portable.js";
 import {
   BlackboxArtifactFactory,
@@ -94,6 +96,8 @@ type SessionRoutes = Pick<
   backend?: "browser";
 };
 type SessionRecorder = Pick<RenderedOutputRecorder, "capture" | "close"> & {
+  timeline?: RenderedOutputRecorder["timeline"];
+  onLost?: (callback: () => void) => void;
   prepare?: (timeoutMs: number) => Promise<void>;
 };
 type SessionBrowser =
@@ -103,6 +107,7 @@ type SessionBrowser =
       "diagnostics" | "setDiagnosticSink" | "isUsable" | "close"
     >;
 type SessionMicrophone = {
+  stream?: BrowserMicrophone["stream"];
   close(): Promise<void>;
   play(...args: Parameters<SessionMicrophonePlayback["play"]>): Promise<{
     startedAt: string;
@@ -170,6 +175,8 @@ export class BrowserAudioSession {
     private readonly redactor: SensitiveDataRedactor,
     private readonly codec: BlackboxRuntimeServices["codec"],
     private readonly reports: BlackboxRuntimeServices["reports"],
+    private readonly microphoneEnabled: boolean,
+    private readonly listenEnabled: boolean,
   ) {}
   static async start(
     raw: unknown,
@@ -257,10 +264,19 @@ export class BrowserAudioSession {
         const audio = input.browserTarget
           ? await (
               await import("./browser/attached.js")
-            ).attachBrowserAudio(input.browserTarget, target, origins)
+            ).attachBrowserAudio(
+              input.browserTarget,
+              target,
+              origins,
+              input.microphoneEnabled,
+            )
           : await (
               await import("./browser/portable.js")
-            ).openPortableAudio(origins);
+            ).openPortableAudio(
+              origins,
+              input.microphoneEnabled,
+              input.listenEnabled,
+            );
         browser = audio.browser;
         recorder = audio.recorder;
         microphone = audio.microphone;
@@ -298,6 +314,8 @@ export class BrowserAudioSession {
         services.redactors.create(),
         codec,
         services.reports,
+        input.microphoneEnabled ?? true,
+        input.listenEnabled ?? true,
       );
       session = createdSession;
       browser.setDiagnosticSink((tag, message) =>
@@ -551,6 +569,37 @@ export class BrowserAudioSession {
       ),
     );
   }
+  private connection: AudioConnection | undefined;
+
+  async connectAudio(listen: boolean, live: boolean, onLost: () => void) {
+    this.ensureRunning();
+    this.recorder.onLost?.(onLost);
+    if (listen) await this.recorder.prepare?.(this.defaultTimeout);
+    this.ensureRunning();
+    if (listen && !this.recorder.timeline)
+      throw errors.output("audio timeline unavailable");
+    this.connection = new AudioConnection(
+      listen ? this.recorder.timeline : undefined,
+      this.store,
+      this.microphoneEnabled
+        ? (input, signal, started) =>
+            runBlackboxEffect(this.playMicrophone(input, signal, started))
+        : undefined,
+      this.microphoneEnabled
+        ? this.microphone.stream?.bind(this.microphone)
+        : undefined,
+      live,
+    );
+    return this.connection.ready();
+  }
+
+  get audio() {
+    this.ensureRunning();
+    if (!this.connection)
+      throw errors.invalid("use connect to open an audio connection first");
+    return this.connection;
+  }
+
   get preparesCapture(): boolean {
     return this.recorder.prepare !== undefined;
   }
@@ -563,6 +612,7 @@ export class BrowserAudioSession {
     return Effect.tryPromise({
       try: async () => {
         this.ensureRunning();
+        if (!this.listenEnabled) throw errors.invalid("tab listening disabled");
         const options = {
             timeoutMs: 30_000,
             thresholdDb: -40,
@@ -641,10 +691,13 @@ export class BrowserAudioSession {
   playMicrophone(
     raw: MicrophoneInput,
     requestSignal?: AbortSignal,
+    onStarted?: () => void,
   ): Effect.Effect<PlaybackReceipt, HarnessError> {
     return Effect.tryPromise({
       try: async () => {
         this.ensureRunning();
+        if (!this.microphoneEnabled)
+          throw errors.invalid("microphone disabled");
         const signal = requestSignal
           ? AbortSignal.any([requestSignal, this.work.signal])
           : this.work.signal;
@@ -725,7 +778,8 @@ export class BrowserAudioSession {
             artifact.sha256,
             this.codec.durationMs(normalized),
             { prerollMs: input.prerollMs!, timeoutMs: input.timeoutMs! },
-            (startedAt) =>
+            (startedAt) => {
+              onStarted?.();
               this.emit(
                 "microphone.playbackStarted",
                 operationId,
@@ -733,7 +787,8 @@ export class BrowserAudioSession {
                   sink: this.routes.microphoneSink,
                   startedAt,
                 }),
-              ),
+              );
+            },
             signal,
           );
           assertNotCancelled(signal);
@@ -977,6 +1032,7 @@ export class BrowserAudioSession {
   private async closeResources() {
     this.work.abort();
     const failures: unknown[] = [];
+    await this.connection?.close().catch((error) => failures.push(error));
     await this.microphone.close().catch((error) => failures.push(error));
     if (this.routes.backend === "browser")
       await this.recorder.close().catch((error) => failures.push(error));

@@ -354,9 +354,13 @@ async function stdio(mcp = false) {
     };
     activeFinalizers.add(close);
     await import("./mcp/server.js").then((m) =>
-      m.runMcpServer((value) => {
-        dispatcher = value;
-      }, mode),
+      m.runMcpServer(
+        (value) => {
+          dispatcher = value;
+        },
+        mode,
+        args.includes("--legacy-tools"),
+      ),
     );
     return;
   }
@@ -478,7 +482,7 @@ async function clean() {
 const usage = `Browser Audio Bridge ${version}
   install-browser [--with-deps]   Install this version's Playwright Chromium
   doctor --loopback              Check browser audio routing
-  mcp [--stdio]                  Start the MCP server on stdin/stdout
+  mcp [--stdio] [--legacy-tools] Start the MCP server on stdin/stdout
   session --stdio                Start an NDJSON session server
   demo [--artifacts DIR]         Run the bundled two-turn local website demo
   run --url URL --scenario FILE --artifacts DIR

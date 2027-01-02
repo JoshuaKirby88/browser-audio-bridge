@@ -5,10 +5,9 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { BrowserContext, CDPSession, Page } from "playwright";
 import { errors } from "../../domain.js";
 import { PcmOutputRecorder } from "../output-capture/capture.js";
+import { tabPcmWorklet, samplesPerPacket, packetLimit } from "./tab-pcm.js";
 
 const sampleRate = 48_000;
-const samplesPerPacket = 960;
-const packetLimit = 200;
 const pollMs = 25;
 const transportTimeoutMs = 5_000;
 const startupTimeoutMs = 10_000;
@@ -126,40 +125,7 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
   }
 });
 `,
-  "pcm.js": `
-class TabPcm extends AudioWorkletProcessor {
-  constructor() {
-    super();
-    this.available = ${packetLimit};
-    this.packet = new DataView(new ArrayBuffer(${samplesPerPacket * 2}));
-    this.index = 0;
-    this.port.onmessage = ({ data }) => { this.available += data; };
-  }
-
-  process(inputs, outputs) {
-    if (!this.packet) return false;
-    const channel = inputs[0][0];
-    for (let i = 0; i < outputs[0][0].length; i++) {
-      const value = Math.max(-1, Math.min(1, channel?.[i] ?? 0));
-      this.packet.setInt16(this.index * 2, Math.round(value * (value < 0 ? 32768 : 32767)), true);
-      this.index++;
-      if (this.index < ${samplesPerPacket}) continue;
-      if (this.available === 0) {
-        this.port.postMessage("overflow");
-        this.packet = null;
-        return false;
-      }
-      this.available--;
-      this.port.postMessage(this.packet.buffer, [this.packet.buffer]);
-      this.packet = new DataView(new ArrayBuffer(${samplesPerPacket * 2}));
-      this.index = 0;
-    }
-    return true;
-  }
-}
-
-registerProcessor("tab-pcm", TabPcm);
-`,
+  "pcm.js": tabPcmWorklet,
 };
 
 type PcmBatch =
@@ -184,7 +150,10 @@ async function within<T>(work: Promise<T>, ms: number, message: string) {
   }
 }
 
-export type TabAudioRecorder = Pick<PcmOutputRecorder, "capture" | "close">;
+export type TabAudioRecorder = Pick<
+  PcmOutputRecorder,
+  "capture" | "close" | "timeline"
+> & { onLost(callback: () => void): void };
 
 /** Call on the dedicated browser's initial localhost tab before loading the site. */
 export async function openTabAudio(
@@ -203,6 +172,7 @@ export async function openTabAudio(
   let cdp: CDPSession | undefined;
   let extensionId: string | undefined;
   let captureFailure: Error | undefined;
+  let onLost: (() => void) | undefined;
   let closing: Promise<void> | undefined;
   let pump: Promise<void> | undefined;
   let lastPacketAt = performance.now();
@@ -214,6 +184,13 @@ export async function openTabAudio(
     if (page.isClosed()) throw errors.output("captured tab closed");
   });
 
+  function lost(cause: unknown) {
+    if (stopped.signal.aborted || captureFailure) return;
+    captureFailure = errors.output("tab audio capture stopped", {
+      cause: String(cause),
+    });
+    onLost?.();
+  }
   const close = () => {
     closing ??= (async () => {
       stopped.abort();
@@ -330,6 +307,7 @@ export async function openTabAudio(
       )
         throw new Error("invalid tab audio batch");
       startupStep = batch.status;
+      if (captureFailure || stopped.signal.aborted) return false;
       for (const packet of batch.packets) {
         if (packet.length !== 4 * Math.ceil((samplesPerPacket * 2) / 3))
           throw new Error("invalid tab audio packet");
@@ -353,20 +331,23 @@ export async function openTabAudio(
     }
 
     pump = (async () => {
-      while (!stopped.signal.aborted) {
+      while (!stopped.signal.aborted && !captureFailure) {
         await delay(pollMs, undefined, { ref: false, signal: stopped.signal });
         await readPcm();
         if (performance.now() - lastPacketAt > transportTimeoutMs)
           throw new Error("the tab audio stream stopped delivering samples");
       }
-    })().catch((cause: unknown) => {
-      if (!stopped.signal.aborted)
-        captureFailure = errors.output("tab audio capture stopped", {
-          cause: String(cause),
-        });
-    });
+    })().catch(lost);
 
-    return { capture: (options) => pcm.capture(options), close };
+    return {
+      capture: (options) => pcm.capture(options),
+      timeline: pcm.timeline,
+      onLost(callback) {
+        onLost = callback;
+        if (captureFailure) callback();
+      },
+      close,
+    };
   } catch (cause) {
     const cleanupError = await close().then(
       () => undefined,

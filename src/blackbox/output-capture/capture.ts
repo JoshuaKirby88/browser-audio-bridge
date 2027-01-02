@@ -4,6 +4,8 @@ import { errors } from "../../domain.js";
 import { encodePcm16Wav } from "../../audio/wav.js";
 import { terminate } from "../process.js";
 import { pulseClientEnvironment } from "../pulse/environment.js";
+import { AudioTimeline, historyMs } from "./timeline.js";
+import { bytesPerMs } from "./recording.js";
 
 const RATE = 48000,
   FRAME_MS = 50,
@@ -83,7 +85,8 @@ export function scanPcmActivity(
 export class PcmHistory {
   private endOffset = 0;
   private readonly bytes: Buffer;
-  constructor(size = FRAME_BYTES * 20 * 130) {
+  // Reserve the partial millisecond at the head of a stream as well.
+  constructor(size = (historyMs + 1) * bytesPerMs) {
     this.bytes = Buffer.allocUnsafe(size);
   }
   get end() {
@@ -119,9 +122,12 @@ export class PcmOutputRecorder {
   private settled: Promise<void> | undefined;
   private readonly history = new PcmHistory();
   private closed = false;
-  constructor(private readonly checkSource: () => void) {}
+  readonly timeline: AudioTimeline;
+  constructor(private readonly checkSource: () => void) {
+    this.timeline = new AudioTimeline(this.history, checkSource);
+  }
   append(chunk: Buffer) {
-    if (!this.closed) this.history.append(chunk);
+    if (!this.closed) this.timeline.append(chunk);
   }
   async capture(options: PcmCaptureOptions): Promise<CapturedRegion> {
     if (this.settled)
@@ -180,7 +186,7 @@ export class PcmOutputRecorder {
   }
   async close(): Promise<void> {
     this.closed = true;
-    await this.settled;
+    await Promise.all([this.settled, this.timeline.close()]);
   }
 }
 export class RenderedOutputRecorder {
@@ -191,6 +197,7 @@ export class RenderedOutputRecorder {
     if (this.child?.exitCode !== null || this.child.signalCode !== null)
       throw errors.output("speaker recorder stopped", { stderr: this.stderr });
   });
+  readonly timeline = this.pcm.timeline;
   constructor(readonly source: string) {}
   async start(): Promise<void> {
     this.child = spawn(

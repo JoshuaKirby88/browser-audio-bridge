@@ -31,6 +31,8 @@ class ChromeDebugger {
     socket.addEventListener("close", () => {
       for (const receive of this.pending.values())
         receive({ error: { message: "Chrome debugger disconnected" } });
+      for (const notify of this.listeners.values())
+        notify({ method: "Target.detachedFromTarget" });
       this.listeners.clear();
     });
   }
@@ -92,13 +94,15 @@ class ChromeDebugger {
 
 export class ChromeTab {
   readonly contexts = new Set<number>();
+  onEvent?: (event: Message) => void;
   private detached = false;
 
   constructor(
     private readonly debuggerConnection: ChromeDebugger,
     private readonly sessionId: string,
   ) {
-    debuggerConnection.listen(sessionId, ({ method, params }) => {
+    debuggerConnection.listen(sessionId, (event) => {
+      const { method, params } = event;
       if (method === "Target.detachedFromTarget") {
         this.detached = true;
         this.contexts.clear();
@@ -114,6 +118,7 @@ export class ChromeTab {
         };
         if (context?.auxData?.isDefault) this.contexts.add(context.id);
       }
+      this.onEvent?.(event);
     });
   }
 

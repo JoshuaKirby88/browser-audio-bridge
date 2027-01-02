@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { chromium, type BrowserContext } from "playwright";
-import { encodePcm16Wav, parseCanonicalWav } from "../../audio/wav.js";
+import { chromium, type Frame, type Page } from "playwright";
+import { normalizeBrowserWav } from "./normalize.js";
 import { errors } from "../../domain.js";
 import { observeBrowser } from "./controller.js";
 import { openTabAudio } from "./tab-audio.js";
@@ -66,29 +66,63 @@ export async function launchPortableBrowser() {
   );
 }
 
-export async function openPortableAudio(origins: readonly string[]) {
+export async function openPortableAudio(
+  origins: readonly string[],
+  microphoneEnabled = true,
+  listenEnabled = true,
+) {
   const context = await launchPortableBrowser();
   try {
     const page = context.pages()[0] ?? (await context.newPage());
     const key = `browserAudio_${randomUUID()}`;
-    await installVirtualMicrophone(context, origins, key);
-    // Start capture on the owned tab before loading the site so autoplay at
-    // navigation is also observable. This request never leaves Chromium.
-    const bootstrap = `http://127.0.0.1/bridge-start-${randomUUID()}`;
-    await page.route(bootstrap, async (route) => {
-      await route.fulfill({
-        contentType: "text/html",
-        body: "<title>Audio session</title>",
-      });
-    });
-    await page.goto(bootstrap);
-    await page.unroute(bootstrap);
-    const recorder = await openTabAudio(context, page);
+    if (microphoneEnabled)
+      await installVirtualMicrophone(context, origins, key);
+    const capture = listenEnabled ? await startCapture(page) : undefined;
+    let unsubscribe: (() => void) | undefined;
+    const recorder = {
+      ...(capture ?? {
+        async capture(): Promise<never> {
+          throw errors.output("tab listening is disabled");
+        },
+      }),
+      onLost(callback: () => void) {
+        const checkNavigation = (frame: Frame) => {
+          if (
+            frame === page.mainFrame() &&
+            URL.parse(frame.url())?.origin !== origins[0]
+          )
+            callback();
+        };
+        page.once("close", callback);
+        page.once("crash", callback);
+        page.on("framenavigated", checkNavigation);
+        unsubscribe = () => {
+          page.off("close", callback);
+          page.off("crash", callback);
+          page.off("framenavigated", checkNavigation);
+        };
+        capture?.onLost(callback);
+        if (page.isClosed()) callback();
+        else checkNavigation(page.mainFrame());
+      },
+      async close() {
+        unsubscribe?.();
+        await capture?.close();
+      },
+    };
     return {
       browser: observeBrowser(context.browser(), context, page),
       recorder,
       microphone: new BrowserMicrophone(page, key),
-      normalize: (input: Buffer) => normalizeBrowserWav(context, input),
+      normalize: (input: Buffer) =>
+        normalizeBrowserWav(input, async (decode, encoded) => {
+          const decoder = await context.newPage();
+          try {
+            return await decoder.evaluate(decode, encoded);
+          } finally {
+            await decoder.close().catch(() => {});
+          }
+        }),
     };
   } catch (cause) {
     await context.close().catch(() => {});
@@ -96,54 +130,18 @@ export async function openPortableAudio(origins: readonly string[]) {
   }
 }
 
-async function normalizeBrowserWav(
-  context: BrowserContext,
-  input: Buffer,
-): Promise<Buffer> {
-  try {
-    parseCanonicalWav(input);
-    return input;
-  } catch {
-    if (
-      input.toString("ascii", 0, 4) !== "RIFF" ||
-      input.toString("ascii", 8, 12) !== "WAVE"
-    )
-      throw errors.audio("browser microphone input must be a WAV file");
-  }
-  // Decode in a fresh helper page, away from the target website's scripts.
-  const decoder = await context.newPage();
-  try {
-    const pcm = await decoder.evaluate(async (encoded) => {
-      const input = Uint8Array.from(atob(encoded), (character) =>
-        character.charCodeAt(0),
-      );
-      const offline = new OfflineAudioContext(1, 1, 48000);
-      const audio = await offline.decodeAudioData(input.buffer);
-      if (audio.duration > 120)
-        throw new Error("WAV is longer than 120 seconds");
-      const output = new Uint8Array(audio.length * 2);
-      const samples = new Int16Array(output.buffer);
-      const channels = Array.from(
-        { length: audio.numberOfChannels },
-        (_, index) => audio.getChannelData(index),
-      );
-      for (let i = 0; i < samples.length; i++) {
-        const sample =
-          channels.reduce((sum, channel) => sum + (channel[i] ?? 0), 0) /
-          channels.length;
-        samples[i] = Math.round(Math.max(-1, Math.min(1, sample)) * 32767);
-      }
-      let binary = "";
-      for (let i = 0; i < output.length; i += 8192)
-        binary += String.fromCharCode(...output.subarray(i, i + 8192));
-      return btoa(binary);
-    }, input.toString("base64"));
-    return encodePcm16Wav(Buffer.from(pcm, "base64"));
-  } catch (cause) {
-    throw errors.conversion("Chromium could not decode the WAV", {
-      cause: String(cause),
+async function startCapture(page: Page) {
+  const context = page.context();
+  // Start capture on the owned tab before loading the site so autoplay at
+  // navigation is also observable. This request never leaves Chromium.
+  const bootstrap = `http://127.0.0.1/bridge-start-${randomUUID()}`;
+  await page.route(bootstrap, async (route) => {
+    await route.fulfill({
+      contentType: "text/html",
+      body: "<title>Audio session</title>",
     });
-  } finally {
-    await decoder.close().catch(() => {});
-  }
+  });
+  await page.goto(bootstrap);
+  await page.unroute(bootstrap);
+  return openTabAudio(context, page);
 }

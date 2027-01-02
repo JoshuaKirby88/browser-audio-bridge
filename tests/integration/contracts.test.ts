@@ -16,7 +16,7 @@ describe("contracts", () => {
     );
     expect(CONTROLLED_SITE_INIT_SCRIPT).toContain("context.currentTime + 0.25");
   });
-  it("exposes the generic black-box MCP tools by default", async () => {
+  it("advertises only the eight audio tools by default", async () => {
     const server = createMcpServer();
     const client = new Client({ name: "test", version: "1" });
     const [ct, st] = InMemoryTransport.createLinkedPair();
@@ -24,15 +24,14 @@ describe("contracts", () => {
     const listed = await client.listTools();
     expect(listed.tools.map((t) => t.name).sort()).toEqual(
       [
-        "act_on_page",
-        "capture_site_audio",
-        "start_capture",
-        "await_capture",
-        "finish_session",
-        "inject_microphone_audio",
-        "observe_page",
-        "start_session",
-        "wait_for_page",
+        "connect",
+        "listen",
+        "start_recording",
+        "stop_recording",
+        "play_microphone",
+        "stop_microphone",
+        "status",
+        "disconnect",
       ].sort(),
     );
     await client.close();

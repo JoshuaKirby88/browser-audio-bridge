@@ -141,6 +141,100 @@ await audio.play();
 await fetch('/noise-playing', {method: 'POST'});
 </script>`;
 
+const callPage = `<!doctype html><meta charset="utf-8"><title>Browser call</title>
+<button id="connect">Connect call</button><button id="play">Play fixture audio</button>
+<p id="status">Ready</p><audio id="remote" autoplay></audio><audio id="fixture"></audio>
+<script type="module">
+const status = document.querySelector('#status');
+const speaker = document.querySelector('#remote');
+const peer = new RTCPeerConnection();
+window.callPeer = peer;
+const caller = location.pathname.endsWith('/caller');
+document.querySelector('#play').onclick = async () => {
+  const player = document.querySelector('#fixture');
+  player.src = '/speech/prompt.wav';
+  await player.play();
+};
+peer.ontrack = ({ track }) => {
+  if (track.kind === 'audio') speaker.srcObject = new MediaStream([track]);
+};
+
+async function describe(peer, offerOrAnswer) {
+  await peer.setLocalDescription(offerOrAnswer);
+  if (peer.iceGatheringState !== 'complete') {
+    await new Promise((resolve) => {
+      const inspect = () => {
+        if (peer.iceGatheringState !== 'complete') return;
+        peer.removeEventListener('icegatheringstatechange', inspect);
+        resolve();
+      };
+      peer.addEventListener('icegatheringstatechange', inspect);
+      inspect();
+    });
+  }
+  return peer.localDescription;
+}
+
+async function sendSignal(description) {
+  const response = await fetch('/signal/' + description.type, {
+    method: 'POST', body: JSON.stringify(description),
+  });
+  if (!response.ok) throw new Error('Signaling write failed');
+}
+
+async function waitForSignal(name) {
+  const deadline = performance.now() + 8000;
+  while (performance.now() < deadline) {
+    const response = await fetch('/signal/' + name);
+    if (response.ok) return response.json();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  throw new Error('Timed out waiting for the other browser');
+}
+
+async function waitForConnection() {
+  if (peer.connectionState === 'connected') return;
+  await new Promise((resolve, reject) => {
+    const inspect = () => {
+      if (!['connected', 'failed', 'closed'].includes(peer.connectionState)) return;
+      peer.removeEventListener('connectionstatechange', inspect);
+      if (peer.connectionState === 'connected') resolve();
+      else reject(new Error('WebRTC connection ' + peer.connectionState));
+    };
+    peer.addEventListener('connectionstatechange', inspect);
+    inspect();
+  });
+}
+
+document.querySelector('#connect').onclick = async () => {
+  try {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    const microphones = devices.filter((device) => device.kind === 'audioinput');
+    const cameras = devices.filter((device) => device.kind === 'videoinput');
+    if (microphones.length !== 1 || cameras.length !== 1)
+      throw new Error('Expected only virtual input devices');
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: { deviceId: { exact: microphones[0].deviceId } },
+      video: { deviceId: { exact: cameras[0].deviceId } },
+    });
+    if (stream.getAudioTracks().length !== 1 || stream.getVideoTracks().length !== 1)
+      throw new Error('Expected an audio track and a blank video track');
+    for (const track of stream.getTracks()) peer.addTrack(track, stream);
+    if (caller) {
+      await sendSignal(await describe(peer, await peer.createOffer()));
+      await peer.setRemoteDescription(await waitForSignal('answer'));
+    } else {
+      await peer.setRemoteDescription(await waitForSignal('offer'));
+      await sendSignal(await describe(peer, await peer.createAnswer()));
+    }
+    await Promise.all([waitForConnection(), speaker.play()]);
+    status.textContent = 'Call connected';
+  } catch (error) {
+    status.textContent = 'Fixture error: ' + error.message;
+  }
+};
+</script>`;
+
 export async function startPortableMcpSite() {
   const speech = await loadSpeech();
   const uploads = new Map<
@@ -148,6 +242,7 @@ export async function startPortableMcpSite() {
     { bytes: Buffer; trackId: string; contentType: string; stopReason: string }
   >();
   const decoded = new Map<string, Buffer>();
+  const signals = new Map<string, Buffer>();
   let noisePlaying = false;
   const noise = toneWav([1603], { toneMs: 700, amplitude: 0.75 });
 
@@ -195,6 +290,22 @@ export async function startPortableMcpSite() {
       response.writeHead(204).end();
     } else if (path === "/noise.wav") {
       response.writeHead(200, { "Content-Type": "audio/wav" }).end(noise);
+    } else if (path === "/signal/offer" || path === "/signal/answer") {
+      if (request.method === "POST") {
+        signals.set(path, await requestBody(request));
+        response.writeHead(204).end();
+      } else {
+        const description = signals.get(path);
+        if (description)
+          response
+            .writeHead(200, { "Content-Type": "application/json" })
+            .end(description);
+        else response.writeHead(404).end();
+      }
+    } else if (path === "/call/caller" || path === "/call/receiver") {
+      response
+        .writeHead(200, { "Content-Type": "text/html; charset=utf-8" })
+        .end(callPage);
     } else if (
       ["/", "/speech/before", "/speech/after", "/noise"].includes(path)
     ) {

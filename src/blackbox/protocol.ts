@@ -210,13 +210,26 @@ export class BlackboxSessionDispatcher {
             "await the existing capture before starting another",
           );
         const operationId = asId.operation(`op-${randomUUID()}`);
+        let ready: () => void = () => {};
+        const armed = session.preparesCapture
+          ? new Promise<{ ok: true }>((resolve) => {
+              ready = () => resolve({ ok: true });
+            })
+          : undefined;
         const result = runBlackboxEffect(
-          session.captureNextOutput(command.params.options, operationId),
+          session.captureNextOutput(command.params.options, operationId, ready),
         ).then(
           (value) => ({ ok: true as const, value }),
           (error: unknown) => ({ ok: false as const, error }),
         );
         this.captures.set(session.id, { operationId, result, awaiting: false });
+        if (armed) {
+          const startup = await Promise.race([armed, result]);
+          if (!startup.ok) {
+            this.captures.delete(session.id);
+            throw startup.error;
+          }
+        }
         return validateOutput("start_capture", { operationId });
       }
       case "await_capture": {

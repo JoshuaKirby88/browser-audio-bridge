@@ -28,7 +28,7 @@ jobs:
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: pnpm format:check && pnpm lint && pnpm typecheck
       - run: node dist/cli.js doctor --loopback
-      - run: pnpm exec vitest run tests/e2e/portable-mcp.test.ts
+      - run: xvfb-run -a pnpm exec vitest run tests/e2e/portable-mcp.test.ts
       - run: pnpm test && pnpm test:e2e && pnpm test:e2e:controlled-regressions
       - run: npm pack --dry-run
 

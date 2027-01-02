@@ -20,7 +20,7 @@ Use Node.js 22 or later and pnpm.
 
 On macOS and Windows, the browser backend uses Chrome, Edge on Windows, or Playwright Chromium. It opens a fresh browser profile and requires no extra audio drivers or FFmpeg. In a managed Chromium environment, `BAB_BROWSER_EXECUTABLE` can select the browser binary.
 
-Linux uses PulseAudio or PipeWire-Pulse by default. Pass `audioBackend: "browser"` to `start_session` to use the browser backend on Linux. Its virtual microphone supports audio-only requests from approved sites.
+Linux uses PulseAudio or PipeWire-Pulse for standalone sessions by default. Pass `audioBackend: "browser"` to use the browser backend on Linux, or [attach to a tab your agent already opened](cli-and-mcp.md#attach-audio-to-an-open-tab). The browser backend also supplies blank video to sites that request a camera along with the microphone.
 
 ```bash
 git clone https://github.com/JoshuaKirby88/browser-audio-bridge.git

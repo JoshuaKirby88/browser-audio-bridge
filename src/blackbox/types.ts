@@ -106,6 +106,12 @@ export const BlackboxStartSessionEffectSchema = Schema.Struct({
   url: HttpUrl,
   artifactRoot: AbsolutePath,
   audioBackend: Schema.optional(Schema.Literal("pulse", "browser")),
+  browserTarget: Schema.optional(
+    Schema.Struct({
+      endpoint: nonEmpty,
+      targetId: Schema.optional(nonEmpty),
+    }),
+  ),
   timeoutMs: Schema.optional(TimeoutMs),
   additionalMicrophoneOrigins: Schema.optional(Schema.Array(HttpUrl)),
   viewport: Schema.optional(BlackboxViewportEffectSchema),

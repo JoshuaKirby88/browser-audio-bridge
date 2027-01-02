@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { chromium } from "playwright";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { analyzeSignature } from "../../src/audio/oracle.js";
 import {
@@ -296,4 +297,155 @@ describe("npm-installed browser MCP", () => {
       }
     }
   }, 90_000);
+
+  it("exchanges WebRTC audio with a tab opened by its own browser harness", async () => {
+    const caller = await openSession("/call/caller");
+    const profile = join(root, "agent-browser");
+    const agentBrowser = await chromium.launchPersistentContext(profile, {
+      ...(process.env.BAB_BROWSER_EXECUTABLE
+        ? { executablePath: process.env.BAB_BROWSER_EXECUTABLE }
+        : { channel: process.platform === "linux" ? "chromium" : "chrome" }),
+      headless: false,
+      ignoreDefaultArgs: ["--mute-audio"],
+      args: [
+        "--remote-debugging-port=0",
+        "--auto-select-tab-capture-source-by-title=Browser call",
+        "--autoplay-policy=no-user-gesture-required",
+      ],
+    });
+    let receiver: unknown;
+    try {
+      const page = agentBrowser.pages()[0]!;
+      const url = new URL("/call/receiver", site.url).href;
+      await page.goto(url);
+      await page.evaluate(() => {
+        document.body.dataset.owner = "agent";
+      });
+      const originalMicrophone = await page.evaluate(() =>
+        Object.hasOwn(navigator.mediaDevices, "getUserMedia"),
+      );
+      const [port, websocket] = (
+        await readFile(join(profile, "DevToolsActivePort"), "utf8")
+      )
+        .trim()
+        .split("\n");
+      const endpoint = `ws://127.0.0.1:${port}${websocket}`;
+      ({ sessionId: receiver } = await tool("start_session", {
+        url,
+        artifactRoot: join(root, "artifacts"),
+        browserTarget: { endpoint },
+      }));
+      expect(await page.locator("body").getAttribute("data-owner")).toBe(
+        "agent",
+      );
+      const prompt = parseCanonicalWav(site.speech.prompt);
+      const { operationId } = await tool("start_capture", {
+        sessionId: receiver,
+        options: { fromNow: true, timeoutMs: 12_000, trailingSilenceMs: 1000 },
+      });
+      await page.getByRole("button", { name: "Play fixture audio" }).click();
+      const firstClip = await tool("await_capture", {
+        sessionId: receiver,
+        operationId,
+      });
+      expect(
+        matchSpeech(
+          prompt,
+          parseCanonicalWav(await readFile(firstClip.path as string)),
+          0,
+          750,
+        ).score,
+      ).toBeGreaterThan(0.85);
+      await Promise.all([
+        (async () => {
+          const { click, waitForText } = controls(caller);
+          await click(button("Connect call"));
+          await waitForText("Call connected");
+        })(),
+        (async () => {
+          await page.getByRole("button", { name: "Connect call" }).click();
+          await page.getByText("Call connected", { exact: true }).waitFor();
+        })(),
+      ]);
+      for (const [source, target, wav] of [
+        [caller, receiver, site.speech.prompt],
+        [receiver, caller, site.speech.opening],
+      ] as const) {
+        const { operationId } = await tool("start_capture", {
+          sessionId: target,
+          options: {
+            fromNow: true,
+            timeoutMs: 12_000,
+            trailingSilenceMs: 1100,
+            prerollMs: 450,
+          },
+        });
+        const path = join(root, "call.wav");
+        await writeFile(path, wav);
+        await tool("inject_microphone_audio", {
+          sessionId: source,
+          input: { path },
+        });
+        const received = await tool("await_capture", {
+          sessionId: target,
+          operationId,
+        }).catch(async (failure: unknown) => {
+          const stats = await page.evaluate(async () => {
+            const peer = (window as unknown as { callPeer: RTCPeerConnection })
+              .callPeer;
+            const values: unknown[] = [];
+            (await peer.getStats()).forEach((row) => {
+              if (
+                row.kind === "audio" &&
+                ["inbound-rtp", "outbound-rtp", "media-source"].includes(
+                  row.type,
+                )
+              ) {
+                values.push({
+                  type: row.type,
+                  packetsReceived: row.packetsReceived,
+                  packetsSent: row.packetsSent,
+                  audioEnergy: row.totalAudioEnergy,
+                  samples: row.totalSamplesReceived,
+                });
+              }
+            });
+            return values;
+          });
+          throw new Error(
+            `Capture on ${target === receiver ? "attached" : "owned"} peer failed: ${JSON.stringify(stats)}`,
+            { cause: failure },
+          );
+        });
+        const result = matchSpeech(
+          parseCanonicalWav(wav),
+          parseCanonicalWav(await readFile(received.path as string)),
+          0,
+          1100,
+        );
+        expect(result.score, JSON.stringify(result)).toBeGreaterThan(0.8);
+      }
+      await tool("finish_session", { sessionId: receiver });
+      receiver = undefined;
+      expect(page.isClosed()).toBe(false);
+      expect(await page.locator("body").getAttribute("data-owner")).toBe(
+        "agent",
+      );
+      expect(
+        await page.evaluate(() =>
+          Object.hasOwn(navigator.mediaDevices, "getUserMedia"),
+        ),
+      ).toBe(originalMicrophone);
+    } finally {
+      try {
+        await Promise.all(
+          [caller, receiver]
+            .filter(Boolean)
+            .map((sessionId) => tool("finish_session", { sessionId })),
+        );
+      } finally {
+        await agentBrowser.close();
+      }
+    }
+  }, 60_000);
 });

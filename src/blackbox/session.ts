@@ -93,7 +93,15 @@ type SessionRoutes = Pick<
 > & {
   backend?: "browser";
 };
-type SessionRecorder = Pick<RenderedOutputRecorder, "capture" | "close">;
+type SessionRecorder = Pick<RenderedOutputRecorder, "capture" | "close"> & {
+  prepare?: (timeoutMs: number) => Promise<void>;
+};
+type SessionBrowser =
+  | BlackboxBrowser
+  | Pick<
+      BlackboxBrowser,
+      "diagnostics" | "setDiagnosticSink" | "isUsable" | "close"
+    >;
 type SessionMicrophone = {
   close(): Promise<void>;
   play(...args: Parameters<SessionMicrophonePlayback["play"]>): Promise<{
@@ -157,7 +165,7 @@ export class BrowserAudioSession {
     private readonly routes: SessionRoutes,
     private readonly recorder: SessionRecorder,
     private readonly microphone: SessionMicrophone,
-    private readonly browser: BlackboxBrowser,
+    private readonly browser: SessionBrowser,
     private readonly defaultTimeout: number,
     private readonly redactor: SensitiveDataRedactor,
     private readonly codec: BlackboxRuntimeServices["codec"],
@@ -174,13 +182,21 @@ export class BrowserAudioSession {
     services: BlackboxRuntimeServices,
     onStarting?: (cancel: (reason: unknown) => Promise<void>) => void,
   ): Promise<BrowserAudioSession> {
-    const portable = useBrowserAudio(input.audioBackend);
+    if (
+      input.browserTarget &&
+      (input.audioBackend === "pulse" || input.viewport)
+    )
+      throw errors.invalid(
+        "an existing tab uses browser audio and keeps its current viewport",
+      );
+    const portable =
+      Boolean(input.browserTarget) || useBrowserAudio(input.audioBackend);
     if (!portable) await services.preflight.check();
     const id = asId.session(`session-${randomUUID()}`),
       store = services.artifacts.create(resolve(input.artifactRoot), id);
     let routes: SessionRoutes | undefined,
       recorder: SessionRecorder | undefined,
-      browser: BlackboxBrowser | undefined,
+      browser: SessionBrowser | undefined,
       session: BrowserAudioSession | undefined;
     let cancellationReason: HarnessError | undefined;
     let cleanupPromise: Promise<void> | undefined;
@@ -238,8 +254,13 @@ export class BrowserAudioSession {
       let microphone: SessionMicrophone;
       let codec = services.codec;
       if (portable) {
-        const { openPortableAudio } = await import("./browser/portable.js");
-        const audio = await openPortableAudio(origins);
+        const audio = input.browserTarget
+          ? await (
+              await import("./browser/attached.js")
+            ).attachBrowserAudio(input.browserTarget, target, origins)
+          : await (
+              await import("./browser/portable.js")
+            ).openPortableAudio(origins);
         browser = audio.browser;
         recorder = audio.recorder;
         microphone = audio.microphone;
@@ -264,7 +285,8 @@ export class BrowserAudioSession {
         microphone = services.microphone.create(routes.microphoneSink);
       }
       checkCancellation();
-      if (input.viewport) await browser.page.setViewportSize(input.viewport);
+      if (input.viewport && "page" in browser)
+        await browser.page.setViewportSize(input.viewport);
       const createdSession = new BrowserAudioSession(
         id,
         store,
@@ -298,15 +320,18 @@ export class BrowserAudioSession {
       });
       createdSession.emit("browser.ready", undefined, {
         microphoneOrigins: [...new Set(origins)],
-        mutedDefaultArgumentRemoved: true,
+        ...(input.browserTarget
+          ? { attachedToExistingTab: true }
+          : { mutedDefaultArgumentRemoved: true }),
       });
       createdSession.lifecycle = { _tag: "running" };
       activeResourceFinalizers.add(createdSession.resourceFinalizer);
       try {
-        await browser.page.goto(input.url, {
-          waitUntil: "domcontentloaded",
-          timeout: createdSession.defaultTimeout,
-        });
+        if ("page" in browser)
+          await browser.page.goto(input.url, {
+            waitUntil: "domcontentloaded",
+            timeout: createdSession.defaultTimeout,
+          });
       } catch (cause) {
         throw errors.navigation("navigation failed", {
           url: input.url,
@@ -366,6 +391,11 @@ export class BrowserAudioSession {
   private async recoverPageError(error: HarnessError) {
     if (!this.browser.isUsable()) await this.cancel(error);
   }
+  private pageController(): BlackboxBrowser {
+    if (!("page" in this.browser))
+      throw errors.action("use your browser tools to control the attached tab");
+    return this.browser;
+  }
   observe(
     options: { includeUnavailable?: boolean | undefined } = {},
   ): Effect.Effect<GenericPageObservation, HarnessError> {
@@ -374,7 +404,8 @@ export class BrowserAudioSession {
         this.ensureRunning();
         const operationId = this.nextOperationId();
         try {
-          const page = this.browser.page,
+          const browser = this.pageController(),
+            page = browser.page,
             bytes = await page.screenshot({ type: "png" }),
             screenshot = await this.store.put(
               "screenshot",
@@ -383,7 +414,7 @@ export class BrowserAudioSession {
               undefined,
               { role: `observation-${operationId}` },
             );
-          const interactiveElements = await this.browser.interactiveElements(
+          const interactiveElements = await browser.interactiveElements(
             options.includeUnavailable,
           );
           const observation = {
@@ -454,7 +485,7 @@ export class BrowserAudioSession {
           this.emit("page.actionStarted", operationId, {
             action: evidenceAction,
           });
-          await this.browser.act(raw, this.defaultTimeout);
+          await this.pageController().act(raw, this.defaultTimeout);
           const endedAt = new Date().toISOString();
           this.emit("page.actionCompleted", operationId, {
             action: evidenceAction,
@@ -493,7 +524,10 @@ export class BrowserAudioSession {
       try: async () => {
         this.ensureRunning();
         const operationId = this.nextOperationId();
-        await this.browser.wait(raw, options.timeoutMs ?? this.defaultTimeout);
+        await this.pageController().wait(
+          raw,
+          options.timeoutMs ?? this.defaultTimeout,
+        );
         this.emit("page.conditionSatisfied", operationId, {
           condition:
             raw.type === "url"
@@ -517,9 +551,14 @@ export class BrowserAudioSession {
       ),
     );
   }
+  get preparesCapture(): boolean {
+    return this.recorder.prepare !== undefined;
+  }
+
   captureNextOutput(
     raw: OutputWaitOptions = {},
     captureOperationId?: import("../domain.js").OperationId,
+    onReady?: () => void,
   ): Effect.Effect<AudioArtifact, HarnessError> {
     return Effect.tryPromise({
       try: async () => {
@@ -543,6 +582,9 @@ export class BrowserAudioSession {
           settleOutput = resolve;
         });
         try {
+          if (this.recorder.prepare)
+            await this.recorder.prepare(options.timeoutMs);
+          onReady?.();
           const region = await this.recorder.capture({
             ...options,
             fromNow: raw.fromNow === true,
@@ -589,7 +631,8 @@ export class BrowserAudioSession {
         this.lifecycle._tag !== "running" ||
         error._tag === "NoOutputAudioError" ||
         error._tag === "AudioClipLimitError" ||
-        (error._tag === "OutputCaptureError" && "operationId" in error.context)
+        (error._tag === "OutputCaptureError" &&
+          ("operationId" in error.context || error.context.retryable === true))
           ? Effect.void
           : Effect.promise(() => this.cancel(error)),
       ),
@@ -612,6 +655,7 @@ export class BrowserAudioSession {
           ...raw,
         } as Required<Pick<MicrophoneInput, "prerollMs" | "timeoutMs">> &
           MicrophoneInput;
+        if (input.recording) this.pageController();
         const operationId = this.nextOperationId();
         if (this.microphoneState._tag === "active")
           throw errors.microphoneBusy("microphone playback is already active", {
@@ -659,11 +703,14 @@ export class BrowserAudioSession {
             const started = performance.now();
             if (input.recording.ready)
               await waitForPlayback(
-                this.browser.wait(input.recording.ready, this.defaultTimeout),
+                this.pageController().wait(
+                  input.recording.ready,
+                  this.defaultTimeout,
+                ),
                 signal,
               );
             await waitForPlayback(
-              this.browser.wait(
+              this.pageController().wait(
                 stop,
                 Math.max(
                   1,

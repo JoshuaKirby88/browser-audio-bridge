@@ -2,6 +2,8 @@
 
 Hear what a Chromium tab plays and send audio through a website's microphone. Browser Audio Bridge makes both available to agents over MCP.
 
+[Attach audio to a tab your agent already opened](docs/cli-and-mcp.md#attach-audio-to-an-open-tab), including tabs signed in through your browser tools.
+
 - **Listen to a tab.** Capture its playback as a WAV that the agent or an audio tool can open.
 - **Record into a website.** Feed a WAV through the virtual microphone while the website uses its own recorder.
 
@@ -15,6 +17,7 @@ In this 21-second demo, the agent captures Alice's message from the tab, transcr
 
 ## Example requests
 
+- **Take a turn in a voice call.** “Join Alice in Meet, listen to her question, and reply aloud.”
 - **Reply to a voice message.** “Listen to Alice’s message in my inbox and leave her a spoken reply.”
 - **Act on an audio-only update.** “Play the handover recording, pull out the names and dates, and give me the WAV alongside your notes.”
 - **Use a voice-only form.** “Listen to each prompt in this speaking exercise, play the matching answer WAV through the microphone, then show me the feedback.”

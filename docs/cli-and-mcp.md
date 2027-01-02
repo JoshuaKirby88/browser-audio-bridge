@@ -34,15 +34,32 @@ The browser backend feeds audio to a virtual microphone inside Chromium. The Pul
 
 See the [installation guide](install.md#connect-an-mcp-client) to connect a stdio client. The server advertises the input schema for each tool.
 
-1. Open the site using `start_session`. Save the returned session ID.
-2. Call `observe_page` to select accessible controls, then use `act_on_page` to click or type.
+1. Open the site with your browser tools. Attach the bridge to that tab using `start_session` and save the returned session ID. A standalone session is also available when your harness has no browser control.
+2. Keep using your browser tools to operate the attached tab. In a standalone session, use `observe_page` and `act_on_page`.
 3. To listen to audio after a click, call `start_capture` with `options.fromNow: true`, use the site's play control, then call `await_capture`. The result includes a local WAV `path` and a session artifact `id`.
-4. Use `inject_microphone_audio` with a local WAV path or an existing audio artifact ID. If the site needs recording to start and stop, provide the two button locators in `recording`.
+4. Use `inject_microphone_audio` with a local WAV path or an existing audio artifact ID. Use your browser tools to start and stop recording on an attached tab. Standalone sessions can accept the two button locators in `recording`.
 5. Confirm that the page reached its saved or submitted state with `wait_for_page`. Call `finish_session` to get the evidence report and release the browser and audio routes.
 
 All waits are bounded. Locator ambiguity and absence are explicit errors. Failed Pulse preflight never falls back to fake media, Web Audio injection, HTTP audio capture, or controlled mode.
 
 For legacy cooperative sessions, explicitly pass `--mode controlled`; that server registers only the legacy vocabulary.
+
+### Attach audio to an open tab
+
+Pass the exact current tab URL and the local Chrome DevTools WebSocket address provided by your browser harness. If two tabs share the same URL, also pass that tab’s Chrome `targetId` inside `browserTarget`.
+
+```json
+{
+  "url": "https://example.com/voice-inbox",
+  "browserTarget": {
+    "endpoint": "ws://127.0.0.1:9222/devtools/browser/example-id"
+  }
+}
+```
+
+Sign-in, navigation, and tab ownership stay with your browser harness. Attach before the site opens its microphone. If the site has already initialized its media, reload the same tab through your browser tools after attaching. The virtual microphone supplies a blank camera track if the site asks for microphone and camera together.
+
+The first `start_capture` opens Chrome’s sharing prompt. Select the current tab with tab audio enabled. The tool returns an operation ID once audio is ready to capture. `timeoutMs` applies to the sharing step and then to the audio wait. Later captures can reuse the same permission until sharing stops. `inject_microphone_audio` accepts mono 48 kHz PCM16 WAVs in attached tabs. `finish_session` releases capture and disconnects the audio tools from the tab.
 
 The ordinary demo site is also an importable Node fixture. `import { startSpeakingFixture } from "browser-audio-bridge/fixture"` returns an isolated controller with `url`, `getUploads()`, and `close()`. Upload bytes remain in process memory and black-box browser requests to `/uploaded/*` always return 404.
 

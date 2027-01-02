@@ -19,8 +19,6 @@ In this 21-second demo, the agent captures Alice's message from the tab, transcr
 - **Act on an audio-only update.** “Play the handover recording, pull out the names and dates, and give me the WAV alongside your notes.”
 - **Use a voice-only form.** “Listen to each prompt in this speaking exercise, play the matching answer WAV through the microphone, then show me the feedback.”
 
-The tools exchange WAV clips. A push-to-talk call where each speaker finishes before the other replies is a possible next experiment. Live conversation needs a separate check of site compatibility, reply delay, and interruptions.
-
 ## Get started
 
 - [Build from source on Linux, macOS, or Windows](docs/install.md#install-from-source). The browser backend works with Chrome, Edge on Windows, or Playwright Chromium. It needs no additional audio drivers or system recording permissions.

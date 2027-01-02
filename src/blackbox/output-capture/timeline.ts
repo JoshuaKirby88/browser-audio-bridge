@@ -86,8 +86,8 @@ export class AudioTimeline {
   }
 
   private ensureOpen() {
-    if (this.closed) throw errors.closed("audio timeline closed");
     this.checkSource();
+    if (this.closed) throw errors.closed("audio timeline closed");
   }
 
   subscribe(receive: (pcm: Buffer) => void): () => void {

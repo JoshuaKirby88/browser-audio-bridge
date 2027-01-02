@@ -155,7 +155,7 @@ export type TabAudioRecorder = Pick<
   "capture" | "close" | "timeline"
 > & { onLost(callback: () => void): void };
 
-/** Call on the dedicated browser's initial localhost tab before loading the site. */
+/** Owns the dedicated browser context. Call on its initial localhost tab. */
 export async function openTabAudio(
   context: BrowserContext,
   page: Page,
@@ -170,7 +170,6 @@ export async function openTabAudio(
 
   let directory: string | undefined;
   let cdp: CDPSession | undefined;
-  let extensionId: string | undefined;
   let captureFailure: Error | undefined;
   let onLost: (() => void) | undefined;
   let closing: Promise<void> | undefined;
@@ -178,7 +177,6 @@ export async function openTabAudio(
   let lastPacketAt = performance.now();
   const stopped = new AbortController();
   const browser = context.browser();
-  const isConnected = () => browser?.isConnected() ?? !page.isClosed();
   const pcm = new PcmOutputRecorder(() => {
     if (captureFailure) throw captureFailure;
     if (page.isClosed()) throw errors.output("captured tab closed");
@@ -196,15 +194,9 @@ export async function openTabAudio(
       stopped.abort();
       const captureSettled = pcm.close();
       try {
-        if (cdp && extensionId && isConnected()) {
-          await within(
-            cdp.send("Extensions.uninstall", { id: extensionId }),
-            transportTimeoutMs,
-            "timed out removing the tab audio extension",
-          ).catch((cause: unknown) => {
-            if (isConnected()) throw cause;
-          });
-        }
+        // This profile is disposable. Closing it releases the active capture
+        // and extension together. Uninstalling during capture can hang Edge.
+        await context.close();
       } finally {
         await cdp?.detach().catch(() => undefined);
         await Promise.all([pump, captureSettled]);
@@ -240,7 +232,6 @@ export async function openTabAudio(
       startupTimeoutMs,
       "timed out loading the tab audio extension",
     );
-    extensionId = id;
     const workerUrl = `chrome-extension://${id}/worker.js`;
     const worker =
       context

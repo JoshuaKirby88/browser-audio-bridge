@@ -400,18 +400,33 @@ describe("npm-installed browser MCP", () => {
       });
       await once(peer, "open");
       const { startMs } = await send("start_recording", connection);
+      // Put a known pause inside a single media resource, independent of
+      // how long it takes the browser to handle a second click.
+      const tone = toneWav(prompts[0]).subarray(44);
+      const sequence = encodePcm16Wav(
+        Buffer.concat([tone, Buffer.alloc(1600 * 96), tone]),
+      );
+      await page.route("**/prompt/0", (route) =>
+        route.fulfill({
+          contentType: "audio/wav",
+          body: sequence,
+        }),
+      );
       const play = page.getByRole("button", { name: "Play prompt" });
       await play.click();
-      await send("listen", { ...connection, nextMs: 2400 });
-      await play.click();
-      await send("listen", { ...connection, nextMs: 1600 });
+      await page.waitForFunction(() => document.querySelector("audio")?.ended);
+      await send("listen", { ...connection, nextMs: 450 });
       const status = await send("status", { ...connection, fromMs: startMs });
       expect(status.recording).toBe(true);
       const { activeMs } = status.activity as { activeMs: [number, number][] };
-      expect(activeMs.length).toBeGreaterThanOrEqual(2);
+      expect(activeMs.length, JSON.stringify(status)).toBeGreaterThanOrEqual(2);
       expect(activeMs.length).toBeLessThanOrEqual(12);
       expect(
-        activeMs.some(([from], i) => i > 0 && from - activeMs[i - 1]![1] > 800),
+        activeMs.some(
+          ([from], i) =>
+            i > 0 && Math.abs(from - activeMs[i - 1]![1] - 1600) < 150,
+        ),
+        JSON.stringify(status),
       ).toBe(true);
       const saved = await send("stop_recording", connection);
       const reread = await audioClient.callTool({
@@ -511,6 +526,7 @@ describe("npm-installed browser MCP", () => {
       ],
     });
     let receiver: unknown;
+    let callerClosed = false;
     try {
       const page = agentBrowser.pages()[0]!;
       const url = new URL("/call/receiver", site.url).href;
@@ -677,12 +693,15 @@ describe("npm-installed browser MCP", () => {
           Object.hasOwn(navigator.mediaDevices, "getUserMedia"),
         ),
       ).toBe(originalMicrophone);
+      await tool("finish_session", { sessionId: caller });
+      callerClosed = true;
     } finally {
       try {
+        // Preserve the original failure if the session already ended.
         await Promise.all(
-          [caller, receiver]
+          [callerClosed ? undefined : caller, receiver]
             .filter(Boolean)
-            .map((sessionId) => tool("finish_session", { sessionId })),
+            .map((sessionId) => call("finish_session", { sessionId })),
         );
       } finally {
         await agentBrowser.close();

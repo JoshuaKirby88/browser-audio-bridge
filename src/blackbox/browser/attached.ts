@@ -230,6 +230,7 @@ function attachedRecorder(
     const packet = params.payload;
     if (typeof packet !== "string" || !packet)
       return lost("Chrome tab sharing ended or overflowed");
+    if (packet.startsWith("error:")) return lost(packet.slice(6, 256));
     const separator = packet.indexOf(":");
     const rate = Number(packet.slice(0, separator));
     if (
@@ -245,7 +246,9 @@ function attachedRecorder(
       return lost("unaligned Chrome audio samples");
     converter ??= new TabResampler(rate);
     if (converter.rate !== rate)
-      return lost("Chrome changed the tab sample rate");
+      return lost(
+        `Chrome changed the tab sample rate from ${converter.rate} to ${rate}`,
+      );
     pcm.append(converter.convert(bytes));
     lastPacketAt = performance.now();
     // Return credits only after Node received the bytes, bounding the backlog
@@ -394,10 +397,16 @@ async function installCapture({
     await clock?.close();
     devices.setCaptureHandleConfig?.({ handle: "", permittedOrigins: [] });
   };
-  function fail() {
+  function fail(cause?: unknown) {
     if (closed) return;
     void stop().catch(() => {});
-    send("");
+    const reason =
+      cause instanceof Error
+        ? cause.message
+        : cause instanceof Event
+          ? cause.type
+          : "audio stream ended";
+    send("error:" + reason.slice(0, 250));
   }
   let credits = packetLimit;
   scope[key] = {
@@ -428,7 +437,11 @@ async function installCapture({
       const { done, value } = await reader.read();
       if (done) break;
       try {
-        if (source.discardedFrames || !credits || value.numberOfFrames > 16384)
+        if (source.discardedFrames)
+          throw new Error(
+            `Chrome discarded ${source.discardedFrames} captured audio frames`,
+          );
+        if (!credits || value.numberOfFrames > 16384)
           throw new Error("Chrome tab capture overflow");
         const channels = value.numberOfChannels;
         const samples = new Int16Array(value.numberOfFrames * channels);

@@ -9,9 +9,9 @@ The agent can also use the page's normal controls to play, pause, or submit a re
 
 ## Watch an agent reply to a voice message
 
-[![Voice inbox showing the message and recorded reply](examples/voice-inbox/voice-inbox.png)](examples/voice-inbox/voice-inbox-demo.mp4)
+https://github.com/user-attachments/assets/486199d1-ce28-49f7-8c8e-702a857c2390
 
-[Watch the 21-second demo](examples/voice-inbox/voice-inbox-demo.mp4). The agent captures Alice's message from the tab, transcribes it with local Whisper, generates a spoken reply, and plays it into the site's microphone. The last clip is the reply the site saved, played back through the tab. Both voices are synthetic.
+In this 21-second demo, the agent captures Alice's message from the tab, transcribes it with local Whisper, generates a spoken reply, and plays it into the site's microphone. The last clip is the reply the site saved, played back through the tab. Both voices are synthetic. [Download the MP4](https://raw.githubusercontent.com/JoshuaKirby88/browser-audio-bridge/main/examples/voice-inbox/voice-inbox-demo.mp4)
 
 ## Example requests
 

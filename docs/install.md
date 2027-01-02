@@ -22,9 +22,7 @@ The demo runs a two-turn audio check against a local test page and saves the res
 
 Use Node.js 22 or later and pnpm.
 
-On macOS and Windows, the browser backend uses Chrome, Edge on Windows, or Playwright Chromium. It opens a fresh browser profile and requires no extra audio drivers or FFmpeg. In a managed Chromium environment, `BAB_BROWSER_EXECUTABLE` can select the browser binary.
-
-Linux uses PulseAudio or PipeWire-Pulse for standalone sessions by default. Pass `audioBackend: "browser"` to use the browser backend on Linux, or [attach to a tab your agent already opened](cli-and-mcp.md#attach-audio-to-an-open-tab). The browser backend also supplies blank video to sites that request a camera along with the microphone.
+On all three platforms, `connect` uses browser audio. Attach to a tab through your harness, or choose `standalone: true` for a temporary Chromium profile. Standalone mode can use Chrome, Playwright Chromium or Edge on Windows. Set `BAB_BROWSER_EXECUTABLE` to select the browser binary. No virtual audio driver, FFmpeg or PulseAudio is required for these tools.
 
 ```bash
 git clone https://github.com/JoshuaKirby88/browser-audio-bridge.git
@@ -39,7 +37,7 @@ When using a source checkout, set the MCP command to `node` and its arguments to
 
 ## Connect an MCP client
 
-Register the MCP server as a local stdio command. This is a JSON configuration example for the published Linux release.
+Register the MCP server as a local stdio command. The same JSON configuration works on Linux, macOS and Windows.
 
 ```json
 {
@@ -78,8 +76,8 @@ The speech was synthesized with Flite and is checked into the test fixtures. The
 
 The default artifact directory is `~/.local/state/browser-audio-bridge`. Set `BAB_ARTIFACT_ROOT` or pass an absolute `artifactRoot` in `connect` to choose another location. Paths refer to the machine running the MCP server.
 
-- **Cannot connect to PulseAudio.** Run `pactl info` as the same user that starts the MCP. If the harness strips inherited variables, forward `XDG_RUNTIME_DIR` or `PULSE_SERVER` when your setup uses a nonstandard socket.
+- **Cannot connect to PulseAudio in the legacy Linux CLI.** Run `pactl info` as the same user that starts the MCP. If the harness strips inherited variables, forward `XDG_RUNTIME_DIR` or `PULSE_SERVER` when your setup uses a nonstandard socket.
 - **Chromium cannot launch.** Run `doctor --loopback`. Install the pinned Chromium and its libraries. Sandbox configuration varies by Linux distribution. Keep sandboxing enabled for untrusted websites. An explicit `BAB_CHROMIUM_SANDBOX=off` override is available for isolated test environments.
-- **No microphone permission.** Use localhost or HTTPS. Microphone access is granted to the initial origin. For a trusted secondary origin declared in advance, pass `additionalMicrophoneOrigins` at session startup.
+- **No microphone permission.** Use localhost or HTTPS. Set `microphone: true` before the site opens its microphone. The virtual microphone is scoped to the connected origin.
 - **Audio between phrases.** Use `listen` with explicit offsets or start a recording. Both preserve the entire interval.
 - **Microphone selection.** In the browser backend, start the site's recording before sending a WAV. The same virtual microphone stream can accept multiple clips. Use a hardware setup when a website requires a physical device ID.

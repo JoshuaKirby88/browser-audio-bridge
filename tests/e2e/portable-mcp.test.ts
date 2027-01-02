@@ -421,13 +421,11 @@ describe("npm-installed browser MCP", () => {
       const { activeMs } = status.activity as { activeMs: [number, number][] };
       expect(activeMs.length, JSON.stringify(status)).toBeGreaterThanOrEqual(2);
       expect(activeMs.length).toBeLessThanOrEqual(12);
-      expect(
-        activeMs.some(
-          ([from], i) =>
-            i > 0 && Math.abs(from - activeMs[i - 1]![1] - 1600) < 150,
-        ),
-        JSON.stringify(status),
-      ).toBe(true);
+      const second = activeMs.findIndex(
+        ([from], i) =>
+          i > 0 && Math.abs(from - activeMs[i - 1]![1] - 1600) < 150,
+      );
+      expect(second, JSON.stringify(status)).toBeGreaterThan(0);
       const saved = await send("stop_recording", connection);
       const reread = await audioClient.callTool({
         name: "listen",
@@ -443,15 +441,23 @@ describe("npm-installed browser MCP", () => {
         { type: "text" },
         { type: "audio", mimeType: "audio/wav", data: wav.toString("base64") },
       ]);
-      for (const pcm of [wav.subarray(44), Buffer.concat(packets)]) {
-        const midpoint = Math.floor(pcm.length / 4) * 2;
-        for (const part of [
-          pcm.subarray(0, midpoint),
-          pcm.subarray(midpoint),
-        ]) {
-          const signature = analyzeSignature(encodePcm16Wav(part), prompts[0]);
-          expect(signature.pass, JSON.stringify(signature)).toBe(true);
-        }
+      // The stream begins before recording. Verify the complete recording
+      // is present, then use the activity map to select each sound.
+      expect(Buffer.concat(packets).includes(wav.subarray(44))).toBe(true);
+      const beforeGap = activeMs[second - 1]![1];
+      const afterGap = activeMs[second]![0];
+      for (const [fromMs, toMs] of [
+        [Math.max(startMs as number, beforeGap - 1200), beforeGap],
+        [afterGap, Math.min(status.endMs as number, afterGap + 1200)],
+      ]) {
+        const clip = await send("listen", { ...connection, fromMs, toMs });
+        const signature = analyzeSignature(
+          await readFile(clip.path as string),
+          prompts[0],
+        );
+        expect(signature.pass, JSON.stringify({ status, signature })).toBe(
+          true,
+        );
       }
       await page.getByRole("button", { name: "Connect microphone" }).click();
       await page.getByText("Microphone connected", { exact: true }).waitFor();
@@ -578,7 +584,11 @@ describe("npm-installed browser MCP", () => {
         })(),
         (async () => {
           await page.getByRole("button", { name: "Connect call" }).click();
-          await page.getByText("Call connected", { exact: true }).waitFor();
+          const status = page.locator("#status");
+          await expect
+            .poll(() => status.textContent(), { timeout: 15_000 })
+            .not.toBe("Ready");
+          expect(await status.textContent()).toBe("Call connected");
         })(),
       ]);
       for (const [source, target, wav] of [

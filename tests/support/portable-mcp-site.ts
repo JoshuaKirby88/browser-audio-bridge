@@ -227,7 +227,9 @@ document.querySelector('#connect').onclick = async () => {
       await peer.setRemoteDescription(await waitForSignal('offer'));
       await sendSignal(await describe(peer, await peer.createAnswer()));
     }
-    await Promise.all([waitForConnection(), speaker.play()]);
+    await waitForConnection();
+    if (!speaker.srcObject) throw new Error('Missing remote audio track');
+    await speaker.play();
     status.textContent = 'Call connected';
   } catch (error) {
     status.textContent = 'Fixture error: ' + error.message;

@@ -28,12 +28,11 @@ browser-audio-bridge session --stdio
 ```
 
 One JSON result is emitted per line and diagnostics stay on stderr. Audio tools return session artifact IDs and local WAV paths.
-Microphone playback invokes `paplay --device=<private sink> --latency-msec=50 <canonical WAV path>` and waits for its complete subprocess exit evidence; it never streams raw PCM on stdin.
-The caller's `timeoutMs` is a hard upper bound for preroll, real-time clip playback, and process cleanup together. Inputs are rejected before `paplay` starts when their decoded WAV duration cannot fit that deadline (or exceeds the 120-second clip cap), so increasing the timeout or shortening the file is explicit rather than silently overrunning an agent call.
+The browser backend feeds audio to a virtual microphone inside Chromium. The PulseAudio backend invokes `paplay --device=<private sink> --latency-msec=50 <canonical WAV path>` and waits for it to exit. The bridge checks that the decoded WAV fits the playback deadline and the 120-second clip limit before playing it.
 
 ## MCP
 
-See the [installation guide](install.md) for a Codex or generic stdio client configuration. The server advertises concrete input schemas for each tool.
+See the [installation guide](install.md#connect-an-mcp-client) to connect a stdio client. The server advertises the input schema for each tool.
 
 1. Open the site using `start_session`. Save the returned session ID.
 2. Call `observe_page` to select accessible controls, then use `act_on_page` to click or type.

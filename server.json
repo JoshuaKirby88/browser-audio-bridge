@@ -2,7 +2,7 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.JoshuaKirby88/browser-audio-bridge",
   "title": "Browser Audio Bridge",
-  "description": "Test browser audio in Chromium with a virtual microphone and WAV capture over MCP.",
+  "description": "Capture browser audio and send WAVs through a website's microphone over MCP.",
   "repository": {
     "url": "https://github.com/JoshuaKirby88/browser-audio-bridge",
     "source": "github"

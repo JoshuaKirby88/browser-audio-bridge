@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { chmod, link, mkdir, open, readFile, unlink } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, parse, relative, resolve, sep } from "node:path";
+import { homedir } from "node:os";
+import { pathToFileURL } from "node:url";
 import type { Artifact, AudioArtifact, SessionId, TurnId } from "../domain.js";
 import { asId, errors } from "../domain.js";
 
@@ -20,7 +22,7 @@ export class ArtifactStore {
   async initialize(): Promise<void> {
     try {
       await mkdir(this.sessionDir, { recursive: true, mode: 0o700 });
-      await chmod(this.sessionDir, 0o700);
+      if (process.platform !== "win32") await chmod(this.sessionDir, 0o700);
     } catch (cause) {
       throw errors.artifact(
         `cannot create artifact directory: ${String(cause)}`,
@@ -84,12 +86,14 @@ export class ArtifactStore {
       } catch (cause) {
         if ((cause as NodeJS.ErrnoException).code !== "EEXIST") throw cause;
       }
-      await chmod(path, 0o600);
-      const directory = await open(this.sessionDir, "r");
-      try {
-        await directory.sync();
-      } finally {
-        await directory.close();
+      if (process.platform !== "win32") {
+        await chmod(path, 0o600);
+        const directory = await open(this.sessionDir, "r");
+        try {
+          await directory.sync();
+        } finally {
+          await directory.close();
+        }
       }
     } catch (cause) {
       throw errors.artifact(`artifact write failed: ${String(cause)}`);
@@ -102,7 +106,7 @@ export class ArtifactStore {
       sessionId: this.sessionId,
       ...(turnId ? { turnId } : {}),
       path: asId.path(path),
-      uri: `file://${path}`,
+      uri: pathToFileURL(path).href,
       sha256: asId.sha(sha),
       bytes: bytes.length,
       mimeType,
@@ -145,13 +149,16 @@ export function assertSafeCleanup(
 ): string {
   const resolved = resolve(target),
     root = resolve(artifactRoot),
-    home = process.env.HOME ? resolve(process.env.HOME) : "";
+    home = resolve(homedir());
+  const child = relative(root, resolved);
   if (
-    resolved === "/" ||
-    resolved === home ||
-    resolved === resolve(repositoryRoot) ||
-    resolved === root ||
-    !resolved.startsWith(`${root}/`)
+    resolved === parse(resolved).root ||
+    relative(home, resolved) === "" ||
+    relative(resolve(repositoryRoot), resolved) === "" ||
+    child === "" ||
+    isAbsolute(child) ||
+    child === ".." ||
+    child.startsWith(`..${sep}`)
   )
     throw errors.invalid("refusing unsafe cleanup target", {
       target: resolved,

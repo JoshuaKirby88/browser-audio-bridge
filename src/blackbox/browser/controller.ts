@@ -21,7 +21,7 @@ export class BlackboxBrowser {
   private crashed = false;
   private diagnosticSink?: (tag: string, message: string) => void;
   constructor(
-    readonly browser: Browser,
+    readonly browser: Browser | null,
     readonly context: BrowserContext,
     readonly page: Page,
     readonly diagnostics: BrowserDiagnostics,
@@ -68,7 +68,11 @@ export class BlackboxBrowser {
     return locator;
   }
   isUsable() {
-    return !this.crashed && this.browser.isConnected() && !this.page.isClosed();
+    return (
+      !this.crashed &&
+      (this.browser?.isConnected() ?? true) &&
+      !this.page.isClosed()
+    );
   }
   async interactiveElements(includeUnavailable = false) {
     const elements = await this.page
@@ -240,7 +244,8 @@ export class BlackboxBrowser {
     }
   }
   async close() {
-    await this.browser.close();
+    if (this.browser) await this.browser.close();
+    else await this.context.close();
   }
 }
 
@@ -271,30 +276,7 @@ export async function launchBrowser(
     const context = await browser.newContext();
     for (const origin of origins)
       await context.grantPermissions(["microphone"], { origin });
-    const page = await context.newPage(),
-      diagnostics: BrowserDiagnostics = {
-        console: [],
-        pageErrors: [],
-        networkFailures: [],
-      };
-    const result = new BlackboxBrowser(browser, context, page, diagnostics),
-      redactor = new SensitiveDataRedactor();
-    page.on("console", (m) => {
-      const message = redactor.redactText(`${m.type()}: ${m.text()}`);
-      diagnostics.console.push(message);
-      result.emitDiagnostic("diagnostic.browserConsole", message);
-    });
-    page.on("pageerror", (e) => {
-      const message = redactor.redactText(e.message);
-      diagnostics.pageErrors.push(message);
-      result.emitDiagnostic("diagnostic.pageError", message);
-    });
-    page.on("requestfailed", (r) => {
-      const message = `${r.method()} ${redactor.redactUrl(r.url())}: ${redactor.redactText(r.failure()?.errorText ?? "failed")}`;
-      diagnostics.networkFailures.push(message);
-      result.emitDiagnostic("diagnostic.requestFailed", message);
-    });
-    return result;
+    return observeBrowser(browser, context, await context.newPage());
   } catch (cause) {
     await browser?.close().catch(() => undefined);
     throw errors.browser("Chromium launch failed", { cause: String(cause) });
@@ -307,3 +289,33 @@ export const BlackboxBrowserControllerLive = Layer.succeed(
   BlackboxBrowserController,
   BlackboxBrowserController.of({ launch: launchBrowser }),
 );
+
+export function observeBrowser(
+  browser: Browser | null,
+  context: BrowserContext,
+  page: Page,
+) {
+  const diagnostics: BrowserDiagnostics = {
+    console: [],
+    pageErrors: [],
+    networkFailures: [],
+  };
+  const result = new BlackboxBrowser(browser, context, page, diagnostics),
+    redactor = new SensitiveDataRedactor();
+  page.on("console", (m) => {
+    const message = redactor.redactText(`${m.type()}: ${m.text()}`);
+    diagnostics.console.push(message);
+    result.emitDiagnostic("diagnostic.browserConsole", message);
+  });
+  page.on("pageerror", (e) => {
+    const message = redactor.redactText(e.message);
+    diagnostics.pageErrors.push(message);
+    result.emitDiagnostic("diagnostic.pageError", message);
+  });
+  page.on("requestfailed", (r) => {
+    const message = `${r.method()} ${redactor.redactUrl(r.url())}: ${redactor.redactText(r.failure()?.errorText ?? "failed")}`;
+    diagnostics.networkFailures.push(message);
+    result.emitDiagnostic("diagnostic.requestFailed", message);
+  });
+  return result;
+}

@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 import { createInterface } from "node:readline";
-import { rm, stat } from "node:fs/promises";
+import { mkdtemp, rm, stat } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { chromium } from "playwright";
 import { ffmpegAvailable, normalizeAudio } from "./audio/codec.js";
 import { parseCanonicalWav } from "./audio/wav.js";
@@ -25,9 +25,19 @@ import { blackboxDispatcherFromEnv } from "./blackbox/protocol.js";
 import { createRequire } from "node:module";
 import { execFileSync } from "node:child_process";
 import { version } from "./version.js";
+import {
+  useBrowserAudio,
+  openPortableAudio,
+} from "./blackbox/browser/portable.js";
 
 const args = process.argv.slice(2);
 const command = args[0];
+const demoScenario = fileURLToPath(
+  new URL(
+    "../fixtures/speaking-site/scenarios/blackbox-two-turn.json",
+    import.meta.url,
+  ),
+);
 const activeFinalizers = new Set<(reason: HarnessError) => Promise<void>>();
 let handlingSignal = false;
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
@@ -122,6 +132,21 @@ function failure(error: unknown) {
 }
 
 async function doctor() {
+  if (useBrowserAudio()) {
+    const shutdown = new AbortController();
+    const task = runPortableDoctor(shutdown.signal);
+    const finalize = async (reason: HarnessError) => {
+      shutdown.abort(reason);
+      await task;
+    };
+    activeFinalizers.add(finalize);
+    try {
+      await task;
+    } finally {
+      activeFinalizers.delete(finalize);
+    }
+    return;
+  }
   const nodeOk = Number(process.versions.node.split(".")[0]) >= 22;
   type DoctorCheck = { ok: boolean; [key: string]: unknown };
   const checks: {
@@ -202,6 +227,47 @@ async function doctor() {
   output({ ok, checks });
   if (!ok) process.exitCode = 3;
 }
+async function runPortableDoctor(signal: AbortSignal) {
+  let root: string | undefined;
+  let fixture: Awaited<ReturnType<typeof startFixture>> | undefined;
+  try {
+    if (args.includes("--loopback")) {
+      root = await mkdtemp(resolve(tmpdir(), "bab-browser-doctor-"));
+      signal.throwIfAborted();
+      fixture = await startFixture(0, undefined, "blackbox");
+      signal.throwIfAborted();
+      await runBlackboxScenario(
+        fixture.url,
+        await readBlackboxScenario(demoScenario),
+        root,
+      );
+    } else {
+      const audio = await openPortableAudio([]);
+      try {
+        await audio.recorder.close();
+      } finally {
+        await audio.browser.close();
+      }
+    }
+    output({
+      ok: true,
+      checks: {
+        platform: { ok: true, value: process.platform },
+        browserAudio: { ok: true },
+        ...(args.includes("--loopback") ? { loopback: { ok: true } } : {}),
+      },
+    });
+  } catch (cause) {
+    output({
+      ok: false,
+      checks: { browserAudio: { ok: false, error: doctorError(cause) } },
+    });
+    process.exitCode = 3;
+  } finally {
+    await fixture?.close();
+    if (root) await rm(root, { recursive: true, force: true });
+  }
+}
 function doctorError(error: unknown): unknown {
   return isHarnessError(error)
     ? { tag: error._tag, message: error.message, context: error.context }
@@ -210,14 +276,7 @@ function doctorError(error: unknown): unknown {
 async function run() {
   const demo = command === "demo";
   const url = demo ? "http://127.0.0.1:0" : option("--url"),
-    scenarioPath = demo
-      ? fileURLToPath(
-          new URL(
-            "../fixtures/speaking-site/scenarios/blackbox-two-turn.json",
-            import.meta.url,
-          ),
-        )
-      : option("--scenario"),
+    scenarioPath = demo ? demoScenario : option("--scenario"),
     artifacts =
       option("--artifacts") ??
       (demo
@@ -418,7 +477,7 @@ async function clean() {
 }
 const usage = `Browser Audio Bridge ${version}
   install-browser [--with-deps]   Install this version's Playwright Chromium
-  doctor --loopback              Check browser and native audio routing
+  doctor --loopback              Check browser audio routing
   mcp [--stdio]                  Start the MCP server on stdin/stdout
   session --stdio                Start an NDJSON session server
   demo [--artifacts DIR]         Run the bundled two-turn local website demo

@@ -1,24 +1,25 @@
 # Browser Audio Bridge
 
-An MCP server for testing audio in web apps. A coding agent can drive a Chromium tab, save what the tab plays as a WAV, and feed a WAV through the site's microphone. The site uses its normal playback and recording code.
+Hear what a Chromium tab plays and send audio through a website's microphone. Browser Audio Bridge makes both available to agents over MCP.
 
-## Hear a recording regression
+- **Listen to a tab.** Capture its playback as a WAV that the agent or an audio tool can open.
+- **Record into a website.** Feed a WAV through the virtual microphone while the website uses its own recorder.
 
-A voice-notes app stops recording when the speaker goes quiet. In this example, it mistook the pause in “Deliver the blue folder … tomorrow” for the end of the answer. A longer silence timeout fixed it. Both recordings came from the app's normal recorder with the same input WAV.
+The agent can also use the page's normal controls to play, pause, or submit a recording. The bridge keeps audio as local files, so the agent can use whichever speech tools it already has.
 
-[Recording with the final word clipped](examples/voice-notes/clipped.wav) · [Recording after the fix](examples/voice-notes/fixed.wav)
+## Get started
 
-The test checks the audio the app actually uploaded. The cross-platform build passed on Linux, macOS, and Windows with Chrome and Edge. [Reproduce the test](https://github.com/JoshuaKirby88/browser-audio-bridge/blob/ci/portable-mcp/docs/install.md#reproduce-the-speech-regression) · [CI results](https://github.com/JoshuaKirby88/browser-audio-bridge/actions/runs/53141114802)
+- [Build from source on Linux, macOS, or Windows](docs/install.md#install-from-source). The browser backend works with Chrome, Edge on Windows, or Playwright Chromium. It needs no additional audio drivers or system recording permissions.
+- [Install the published Linux package](docs/install.md#install-the-linux-release). This version uses a PulseAudio-compatible server and FFmpeg.
 
-## Try it
+After [connecting an MCP client](docs/install.md#connect-an-mcp-client), try a request like this.
 
-- [Linux npm release](docs/install.md#install-the-linux-release). Uses an existing PulseAudio-compatible server and FFmpeg.
-- [Cross-platform source build](https://github.com/JoshuaKirby88/browser-audio-bridge/blob/ci/portable-mcp/docs/install.md#install-from-source). The browser backend uses Chrome, Edge on Windows, or Playwright Chromium. It needs no additional audio drivers or system recording permissions.
+> Open my voice-notes app. Capture the prompt it plays, then use the app's recorder to answer with `reminder.wav`. Give me the captured prompt and confirm the site saved the answer.
 
-Connect it to a coding agent with local stdio MCP support, then try a request like this.
+## Hear it in use
 
-> Open my voice-notes app at http://localhost:3000. Capture what plays when you press Preview. Use the app's Record and Stop buttons to submit my test WAV through its microphone, then check what the app saved.
+The same voice note, “Deliver the blue folder … tomorrow,” went through a website's recorder twice. The original recorder stopped during the pause. After its silence timeout was extended, the saved recording included the final word.
 
-The bridge reads and writes local WAV files and keeps a session report with artifact paths. You can use any tools you already have to create or interpret the audio.
+[Clipped recording](examples/voice-notes/clipped.wav) · [Complete recording](examples/voice-notes/fixed.wav)
 
-[Installation and MCP client setup](docs/install.md) · [Tool reference](docs/cli-and-mcp.md) · [Artifact handling](docs/artifacts-security.md)
+[Reproduce the example](docs/install.md#reproduce-the-speech-regression) · [Cross-platform CI](https://github.com/JoshuaKirby88/browser-audio-bridge/actions/workflows/ci.yml) · [Tool reference](docs/cli-and-mcp.md) · [Artifact handling](docs/artifacts-security.md)

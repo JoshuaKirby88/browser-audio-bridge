@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -27,5 +28,35 @@ jobs:
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: pnpm format:check && pnpm lint && pnpm typecheck
       - run: node dist/cli.js doctor --loopback
+      - run: pnpm exec vitest run tests/e2e/portable-mcp.test.ts
       - run: pnpm test && pnpm test:e2e && pnpm test:e2e:controlled-regressions
       - run: npm pack --dry-run
+
+  portable-mcp:
+    name: Installed browser MCP (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: pnpm/action-setup@v4
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: pnpm exec vitest run tests/e2e/portable-mcp.test.ts
+      - name: Test the Windows system browser (Edge)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $edge = @(${env:ProgramFiles(x86)}, $env:ProgramFiles) |
+            ForEach-Object { Join-Path $_ 'Microsoft\Edge\Application\msedge.exe' } |
+            Where-Object { Test-Path -LiteralPath $_ } |
+            Select-Object -First 1
+          if (-not $edge) { throw 'Microsoft Edge is missing from the Windows runner' }
+          $env:BAB_BROWSER_EXECUTABLE = $edge
+          pnpm exec vitest run tests/e2e/portable-mcp.test.ts

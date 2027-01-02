@@ -105,6 +105,7 @@ export type PageCondition = typeof BlackboxPageConditionEffectSchema.Encoded;
 export const BlackboxStartSessionEffectSchema = Schema.Struct({
   url: HttpUrl,
   artifactRoot: AbsolutePath,
+  audioBackend: Schema.optional(Schema.Literal("pulse", "browser")),
   timeoutMs: Schema.optional(TimeoutMs),
   additionalMicrophoneOrigins: Schema.optional(Schema.Array(HttpUrl)),
   viewport: Schema.optional(BlackboxViewportEffectSchema),
@@ -213,6 +214,7 @@ export const BlackboxProcessEvidenceEffectSchema = Schema.Struct({
   endedAt: isoTimestamp,
 });
 export const BlackboxPulseRoutesEffectSchema = Schema.Struct({
+  backend: Schema.optional(Schema.Literal("browser")),
   outputSink: nonEmpty,
   microphoneSink: nonEmpty,
   moduleIds: Schema.Array(

@@ -7,16 +7,28 @@ Hear what a Chromium tab plays and send audio through a website's microphone. Br
 
 The agent can also use the page's normal controls to play, pause, or submit a recording. The bridge keeps audio as local files, so the agent can use whichever speech tools it already has.
 
+## Watch an agent reply to a voice message
+
+[![Voice inbox showing the message and recorded reply](examples/voice-inbox/voice-inbox.png)](examples/voice-inbox/voice-inbox-demo.mp4)
+
+[Watch the 21-second demo](examples/voice-inbox/voice-inbox-demo.mp4). The agent captures Alice's message from the tab, transcribes it with local Whisper, generates a spoken reply, and plays it into the site's microphone. The last clip is the reply the site saved, played back through the tab. Both voices are synthetic.
+
+## Example requests
+
+- **Reply to a voice message.** “Listen to Alice’s message in my inbox and leave her a spoken reply.”
+- **Act on an audio-only update.** “Play the handover recording, pull out the names and dates, and give me the WAV alongside your notes.”
+- **Use a voice-only form.** “Listen to each prompt in this speaking exercise, play the matching answer WAV through the microphone, then show me the feedback.”
+
+The tools exchange WAV clips. A push-to-talk call where each speaker finishes before the other replies is a possible next experiment. Live conversation needs a separate check of site compatibility, reply delay, and interruptions.
+
 ## Get started
 
 - [Build from source on Linux, macOS, or Windows](docs/install.md#install-from-source). The browser backend works with Chrome, Edge on Windows, or Playwright Chromium. It needs no additional audio drivers or system recording permissions.
 - [Install the published Linux package](docs/install.md#install-the-linux-release). This version uses a PulseAudio-compatible server and FFmpeg.
 
-After [connecting an MCP client](docs/install.md#connect-an-mcp-client), try a request like this.
+Connect your agent with [the MCP setup guide](docs/install.md#connect-an-mcp-client).
 
-> Open my voice-notes app. Capture the prompt it plays, then use the app's recorder to answer with `reminder.wav`. Give me the captured prompt and confirm the site saved the answer.
-
-## Hear it in use
+## Check what a site recorded
 
 The same voice note, “Deliver the blue folder … tomorrow,” went through a website's recorder twice. The original recorder stopped during the pause. After its silence timeout was extended, the saved recording included the final word.
 

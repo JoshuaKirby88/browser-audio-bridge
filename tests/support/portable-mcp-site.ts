@@ -25,6 +25,10 @@ let turn = 0;
 let microphone, recorder, chunks;
 let audioClock, analyser, silenceWatch;
 
+// WebRTC adapters can wrap getUserMedia before the page opens its microphone.
+const requestMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+navigator.mediaDevices.getUserMedia = (constraints) => requestMedia(constraints);
+
 function onClick(button, action) {
   button.onclick = () => action().catch((error) => {
     status.textContent = 'Fixture error: ' + error.message;

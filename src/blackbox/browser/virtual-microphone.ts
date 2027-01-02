@@ -26,6 +26,9 @@ export async function installVirtualMicrophone(
       }
       const media = navigator.mediaDevices;
       Object.defineProperty(media, "getUserMedia", {
+        // WebRTC adapters wrap this method on the MediaDevices instance.
+        configurable: true,
+        writable: true,
         value: async (constraints: MediaStreamConstraints) => {
           if (!approvedOrigins.includes(globalThis.origin))
             throw new DOMException(
